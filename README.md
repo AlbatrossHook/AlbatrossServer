@@ -1,6 +1,6 @@
 # AlbatrossServer
 
-[中文](README_CN.md) · Version **4.0.0**
+[中文](README_CN.md) · Version **4.9.0**
 
 AlbatrossServer is a root-based Android instrumentation framework. It injects an agent into
 application processes (and optionally `system_server`), exposes a line-based RPC service inside
@@ -22,14 +22,17 @@ management, and device automation.
 | App control | `device.start_app()`, `stop_app()`, `install_if_not_exist()`, `uninstall_package()`, `silence_install()`, `get_user_packages()`, `get_package_uid()` | normal device/app automation |
 | Attach injection | `device.attach()`, `attach_with_plugins()`, `attach_with_plugin_ids()` | inject into an already-running Java process |
 | Spawn injection | `device.launch_fast()`, `launch_with_plugins()`, legacy `launch()` | start the target with the plugin already registered |
+| Launch filtering | `device.attach(processes=..., component_types=...)`, `device.launch_fast(processes=..., component_types=...)`, `client.set_intercept_filter()` | after a uid match, narrow injection by package / process name (globs, `!` exclusions) / component type (the process creation reason); a miss means no broadcast at all |
 | Plugin management | `device.register_plugin()`, `reload_plugin()`, `remove_plugin()`, `add_plugin_rule()`, `client.clear_plugins()` | push / register / update / remove plugins |
+| Namespaces | `albatross namespace show|set|random|reset|map|cache`, `inject --namespace/--random-namespace/--namespace-seed` | rename the framework package per release or per injection; class names stay consistent with the shipped payload |
 | Java instruction hook | `app.hook_method()`, `unhook_method()`, `hook_class()`, `unhook_class()`, `find_method()` | hook a dex-PC window or a whole class |
 | Signature-free dynamic hook | `app.dyn_hook_method()`, `dyn_hook_method_return()`, `dyn_unhook_method()`, `dyn_hook_class()`, `dyn_unhook_class()` | trampoline hook by class/method/arg-count, no caller patch |
 | Hook hit records | `app.hook_events_enable()`, `hook_events_status()`, `hook_events_pull()`, `hook_events()`, `hook_events_clear()` | pull structured hit records from an in-process ring buffer |
 | Java method trace | `app.trace_call()`, `trace_return()`, `trace_keyword()`, `trace_string()`, `stop_trace()`, `set_trace_timeout()`, `set_trace_max_events()`, `trace_status()`, `trace_java_method()`, `untrace_java_method()`, `java_method_trace_status()` | method-level execution trace via OceanTracker |
 | Native trace | `app.trace_native_function()`, `stop_native_trace()`, `native_trace_status()`, `native_trace_dump()` | call/ret/exec/block trace with registers and memory bytes |
 | Native inspection | `app.get_modules()`, `app.get_functions()`, `app.watch_func()`, `app.watch_library_load()`, `app.dump_native_method()` | module/function discovery and library-load notifications |
-| CModule | `app.cmodule_run/compile/call/call_v/get_symbol/free/run_isolated/...` | compile and run C inside the target process with tcc |
+| CModule | `app.cmodule_run/compile/call/call_v/get_symbol/free/run_isolated/...` | compile and run C inside the target process with tcc (bundles `jni.h`, supports C-side Java hooking via `AlbJavaHook*` and calling Java via `AlbJavaCall*`) |
+| CModule pre-flight checks | `albatross cmodule lint <file|-> --arch`, `albatross cmodule compile <file|-> -s SERIAL`, `client.cmodule_compile_check()` | host-side clang lint (offline, virtual headers bundled) and root-server fork compile via tcc (no app injection) before deploying a script |
 | JVM in a native process | `client.load_jvm()` (both root and injected clients) | create a JVM in a process that has none, then load dex/plugins |
 | system_server | `device.system_server_client`, `device.load_system_plugin()`, `client.set_system_server_agent()` | rule/interception management and system plugins |
 | Anti-detection / hiding | `AlbatrossInitFlags.FLAG_ANTI_DETECTION`, `InjectFlag.MEMFD`, `InjectFlag.WXORX`, `client.support_extend_kpm()`, `client.hide_path()`, `client.redirect_path()` | reduce injection traces; optional KPM support |
@@ -47,9 +50,9 @@ trees; the root service and native library are shipped in `resource/jniLibs/`.
 ### Device
 
 - **Root** (Magisk, APatch or KernelSU). `su -c id` must return `uid=0`.
-- **Android 7.0 (API 24) or newer.** The supported/reference range is Android 7–15; newer or
-  vendor builds may work but are not guaranteed. Expect ROM-specific differences in
-  `system_server` internals.
+- **Android 8.0 (API 26) or newer** (API < 26 is rejected cleanly at runtime). Verified across
+  **Android 8.0–17 (API 26–37, including 16 KB page-size devices)**. Expect ROM-specific differences
+  in `system_server` internals.
 - ABIs: `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`.
 - **LSPosed must not be present in the target process.** Disable it before a `launch`/`launch_fast`
   start, and make sure it was not injected before an `attach`; check
@@ -60,7 +63,8 @@ trees; the root service and native library are shipped in `resource/jniLibs/`.
 ### Host
 
 - **Python 3.10+** — the package uses `str | None` (PEP 604) in runtime annotations.
-- `pip install -r albatross-python/requirements.txt` (`toml`, `watchdog`).
+- Install the wheel (3.1); for a source checkout run
+  `pip install -r albatross-python/requirements.txt` (`toml`, `watchdog`).
 - `adb` in `PATH`, or set `adb_path` in the config.
 - Linux is the tested host. Windows code paths exist but are not regularly tested.
 
@@ -68,11 +72,252 @@ trees; the root service and native library are shipped in `resource/jniLibs/`.
 
 ## 3. Quick start
 
-### 3.1 Get the `resource` package
+### 3.1 Install the Python client
 
-The `resource/` directory in git is not a complete runnable payload (it contains placeholders
-and possibly stale artifacts). Download the matching release assets (or build them) and lay
-them out like this:
+The distribution is named `albatross-server`; the installed command is `albatross` and the import package is `albatross`.
+
+**From a wheel (recommended).** Build a self-contained wheel; it bundles the Android payload
+(`albatross_server` + `libalbatross_base.so` for all four ABIs, both agent dex files and the demo
+plugin):
+
+```bash
+python3 script/build_wheel.py
+python3 -m pip install dist/albatross_server-4.9.0-py3-none-any.whl
+albatross doctor
+```
+
+`script/build_wheel.py` validates the payload, runs the offline tests, verifies the wheel
+contents/metadata and installs it into a throw-away venv before printing the final path.
+Before staging it also asserts payload consistency: `albatross.jar` must contain every AAR
+class, and every native method declared by the AARs must exist in each bundled
+`libalbatross_base.so` (`--skip-payload-check` bypasses this).
+Useful options:
+
+```bash
+python3 script/build_wheel.py --resource resource_v4.0_20261020.zip  # bundle a release archive
+python3 script/build_wheel.py --slim          # client only; payload via ALBATROSS_RESOURCE_DIR
+python3 script/build_wheel.py --no-tests --keep-stage
+```
+
+The offline suite is plain `unittest`: `python3 -m unittest discover -s tests -t .` (no device or
+network required).
+
+**From a source checkout.** `pip install .` also bundles `resource/` when that directory contains
+the payload. Alternatively install the requirements and point `PYTHONPATH` at the source tree as
+shown in 3.3.
+
+The installed command provides:
+
+```bash
+albatross build-info                   # server/albatross/android commits behind this wheel
+albatross doctor                       # payload, config, adb and device check
+albatross resources [--json]           # resolved resource directory + validation
+albatross unpack-resources ./resource  # copy the bundled payload out
+albatross inject <package> --plugin ./myplugin --mode attach  # source dir: build + detect + cache
+albatross build-plugin <sources> -o Plugin.dex   # also writes Plugin.dex.json
+albatross inject <package> --plugin Plugin.dex --mode attach|launch   # class from Plugin.dex.json
+albatross inject <package> --plugin Plugin.dex --plugin-class <class> --mode attach|launch  # explicit
+albatross inject <package>             # inject only the app_agent, then open the RPC console
+```
+
+`--json` and the `<output>.json` sidecar are UTF-8 (`ensure_ascii=False`): Chinese source paths
+and manifest fields such as `plugin_name`/`description` stay readable instead of `\uXXXX`.
+
+Compile a Java plugin and inject it into an app:
+
+```bash
+# compile the demo plugin (or any .java file / source directory) to a bare dex
+albatross build-plugin albatross-java/plugin_demo/src/main/java -o DemoPlugin.dex
+
+# attach to the running processes, or register a rule and cold-start through system_server
+# (the entry class is read from DemoPlugin.dex.json; pass --plugin-class to override)
+albatross inject qing.albatross --plugin DemoPlugin.dex --mode attach
+albatross inject qing.albatross --plugin DemoPlugin.dex --mode launch
+albatross inject qing.albatross --plugin DemoPlugin.dex \
+  --plugin-class qing.albatross.plugin.app.DemoPlugin --mode attach   # explicit override
+```
+
+`--plugin` also accepts a Java source file or directory. The CLI compiles it with javac+d8,
+detects the `AlbatrossPlugin` entry class (classes, then `AndroidManifest.xml`), caches the dex by
+content fingerprint under `~/.cache/albatross/plugin-dex`, and injects it in one step:
+
+```bash
+albatross inject qing.albatross --plugin ./myplugin --mode attach
+albatross inject qing.albatross --plugin ./myplugin --plugin-class demo.MyPlugin
+albatross inject qing.albatross --plugin ./myplugin --rebuild   # ignore the cache
+albatross inject qing.albatross --plugin ./myplugin --dry-run --json
+```
+
+`--plugin-class` only selects the entry class; it does not invalidate the cached dex. The cache
+keeps the newest 5 fingerprints per source (`ALBATROSS_PLUGIN_CACHE_KEEP`) and prunes older,
+unused ones (`ALBATROSS_PLUGIN_CACHE_MIN_AGE`, default 1h).
+
+`build-plugin` uses the same content-addressed cache by default (no flag needed; an unchanged
+source is a cache hit in about 0.1s); `--no-cache` forces a compile and `--rebuild` rebuilds once.
+`-o out.dex` copies the dex (and sidecar) out of the cache; without `-o` it still lands next to the
+source. `--no-metadata`, `--require-plugin-class` and the toolchain flags (`--android-sdk`,
+`--javac`, `--d8`, ...) apply to cached/source builds too.
+
+A plugin that lives in a Gradle project does not need `--classpath` for in-project dependencies:
+`build-plugin` reads the module's `build.gradle(.kts)` and the nearest `settings.gradle(.kts)`, then
+compiles `implementation` / `api` / `runtimeOnly` `project(":x")` dependencies (recursively) into the
+dex and keeps `compileOnly` ones on the javac classpath only. Use `--no-gradle-deps` to disable this,
+and `--gradle-settings PATH` when the build root is not above the plugin module.
+
+Source builds are Java-only: external Maven coordinates (`"g:a:v"`), `res/` (aapt2), Kotlin and
+AIDL are not resolved; pass those jars with `--classpath`, or build with Gradle /
+`script/build_plugin_dex.py` first and inject the resulting dex.
+
+Wheels embed `albatross/_build_info.json` with the server, AlbatrossAndroid and (when the
+resource carries it) native Albatross commits plus payload SHA-256 values. Inspect it with
+`albatross build-info [--json]` or `albatross doctor --json` (`.provenance`). Release builds can
+use `script/build_wheel.py --require-provenance --require-clean`; `--vcs-version` adds a PEP 440
+local version for development wheels only (PyPI rejects local versions).
+
+### Plugin repository (publish / install / inject by name)
+
+A repository is a static directory (`index.json` + `plugins/<name>/<version>/*.zip`) that any
+static host can serve. Publishing builds a deterministic bundle, installing verifies SHA-256 and
+copies it under `~/.albatross/plugins`, and `inject --plugin <name>` resolves the installed dex:
+
+```bash
+albatross plugin publish ./myplugin --name my-plugin --version 1.0.0 --repo ./repo
+albatross plugin publish --dex out/x.dex --apk out/x.apk --name x --version 1.0.0 --repo ./repo
+# index-only repository: keep index.json in git, host the zips on Releases/CDN
+albatross plugin publish ./myplugin --name my-plugin --version 1.0.0 --repo ./repo \
+  --bundle-url https://github.com/u/r/releases/download/v1.0.0/my-plugin-1.0.0.zip \
+  --bundle-out dist/my-plugin-1.0.0.zip
+albatross repo add official https://example.com/albatross-plugins/index.json
+albatross plugin list --available
+albatross plugin install my-plugin          # or my-plugin@1.0.0
+albatross plugin info my-plugin
+albatross inject <package> --plugin my-plugin
+```
+
+A single plugin can also be installed without a repository: `plugin install` accepts a bundle
+`.zip` URL, any HTTP URL (content is detected), a local directory with `plugin.json`, a `.zip`
+archive, or a GitHub/GitLab repository URL. Git URLs use the HTTPS source archive (no `git`
+binary), with `#ref` / `--ref` / `--path` for tags, branches and monorepos.
+
+A Java source tree (a plugin module) or a bare `.dex`/`.apk` installs directly as well: the source
+tree is compiled with the `build-plugin` pipeline (Gradle `project(...)` dependencies included,
+cached dex reused) and the entry class comes from the build or the `.dex.json` sidecar. The name
+defaults to the directory/file name and the version to the module's `versionName` (or top-level
+`version`), then `1.0.0`; `--name` / `--version` override both. `description` / `author` / `support`
+come from the plugin's `AndroidManifest.xml` (`plugin_description` / `plugin_author` /
+`plugin_support`), and `--description` / `--author` / `--support` override them:
+
+```bash
+albatross plugin install ./myplugin/src --name my-plugin --version 1.0.0
+albatross plugin install ./out/my-plugin.dex
+albatross inject <package> --plugin my-plugin
+```
+
+`bundle.url` in `index.json` may also be an absolute `http`/`https`/`file` URL, so a repository
+kept in git only needs to carry `index.json`; installs still verify the SHA-256 and size.
+
+`plugin install` accepts a name (`name[@version]`), a bundle `.zip` or a direct URL. Multiple
+repositories are merged by priority (`--repo NAME` disambiguates conflicting bundles); indexes are
+cached under `~/.cache/albatross/plugin-repos` with automatic offline fallback. The same repository
+is consumed by AlbatrossManager (repository page + `SET_PLUGIN_REPO` / `PLUGIN_REPO_LIST` /
+`INSTALL_PLUGIN_FROM_REPO` broadcasts): APK bundles use the normal package install path, dex-only
+bundles are registered as `repo:<name>` (hook-only, no plugin config UI).
+
+Plugin options are optional: without `--plugin` the CLI injects only the app_agent (the built-in
+AppApi RPC surface), which is the fast path for debugging without writing a plugin. When stdin is
+a terminal it then opens an interactive RPC console (force it with `-i`, disable with
+`--no-interactive`; `-c/--command` runs commands and exits):
+
+```bash
+albatross inject qing.albatross -s <serial>          # attach + console
+albatross inject qing.albatross --mode launch        # cold start + console
+albatross inject qing.albatross -c 'rpc getuid' -c 'methods'
+albatross rpc qing.albatross -s <serial>             # connect without re-injecting
+albatross rpc qing.albatross -s <serial> --inject-if-needed   # inject the agent first
+albatross rpc qing.albatross -s <serial> --list-processes --json   # multi-process candidates
+albatross rpc qing.albatross -s <serial> --process search --json -c 'rpc getuid'
+albatross rpc qing.albatross -s <serial> --json -c 'ping'
+albatross rpc qing.albatross -s <serial> --subscribe --json -c 'listen 10'
+albatross rpc qing.albatross -s <serial> --transcript run.jsonl --events events.jsonl -c 'ping'
+albatross rpc qing.albatross -s <serial> --lock --keep-forward -c 'ping'
+printf 'ping\nrpc getuid\n' | albatross rpc qing.albatross -s <serial>
+```
+
+Console commands: `methods [--offset N] [--limit N] [--names-only] [pattern]` (names and
+signatures), `describe <method>` (signature, types, method id, dynamic flag and usage), `ping`,
+`refresh` (re-read the API table after a CModule/plugin registers RPC at runtime; unknown methods
+also trigger one automatic refresh), `rpc [--raw] [--timeout S] [--args JSON] <method> [args...]`
+(`call` is an alias), `subscribe [pattern]` / `unsubscribe` / `listen [SECONDS]` (broadcasts over
+a second connection), `processes` (`pids` alias) and `connect <pid|#index|name>` (switch
+processes), `reconnect` (re-discover/inject after a restart), `info`, `verbose on|off`, `quit`.
+A blank line only reprints the prompt; `quit`/`exit`/Ctrl-D print
+`detached from <target>:<pid>` plus a copy-paste `albatross rpc <target> --pid <pid> -s <serial>`
+reconnect command (`--json` emits an `exit` event with `reattach` instead).
+
+Multi-process selection: `attach` injects every Java process of the package while the console
+connects to one. The main process (full name or comm equals the package) is preferred; a single
+process is used directly; anything else is an `ambiguous_process` error (exit code 2) listing
+`--process` candidates unless `--first` is given. `--process` accepts pid, `#index` (1-based), full
+name, the suffix after `:` (`search` matches `pkg:search` before package substrings) or a unique
+substring; `inject --mode attach --process ...` injects only that pid. Full names are read from
+`/proc/<pid>/cmdline` because `uid_processes` comm is truncated to 15 characters.
+
+After a mid-call socket close the console reconnects and retries **read-only** methods once
+(`get_*`/`is_*`/`list_*`/`dump_*`/`*_status`/`ping`); mutating calls need `--retry-unsafe`
+(they may already have run). In a terminal the prompt includes `target:pid`, tab completion is
+enabled and history is stored in `~/.albatross/console_history` (`--no-history` disables it).
+Arguments are converted using the server-reported signature: `42`/`0x10`, `true|false`, `1.5`,
+plain strings, `'{"k":1}'` for JSON, `hex:0102ff` for bytes, a character for char;
+`--args '[1, "text"]'` passes a JSON array directly.
+
+`--json` emits JSON Lines (`connect`, `rpc`, `broadcast`, `reconnect`, `listen`, `error` events)
+and keeps client logs and the interactive prompt on stderr, so stdout is line-parsable. Errors
+carry `code` (`usage`/`no_process`/`not_injected`/`ambiguous_process`/`payload_capability`/
+`device_busy`/...), `processes` candidates and `failures` for attach. Exit codes: 0 ok, 1 runtime
+failure, 2 usage/process selection, 3 device busy, 4 no process/not injected, 6 device offline.
+`-c/--command`, `--command-file FILE` (`-` = stdin) and piped stdin run batches; `--fail-fast`
+stops at the first error; `--timing` appends the round-trip time; `--transcript FILE`
+(`--transcript-append`, mode 0600) and `--events FILE` (JSONL broadcasts with timestamps) record
+the session; `--keep-forward` keeps the adb forward for reuse; `--lock` acquires
+`script/device_lock.sh` (`ALBATROSS_DEVICE_LOCK`). `--no-interactive` disables the prompt (for
+`rpc` without commands it only reports the connection); `--connect-timeout` controls the wait for
+the app RPC endpoint; `--activity` pins the activity used by agent-only `--mode launch`.
+
+> Agent-only injection needs a payload built from current sources (`android_load_plugin`
+> null-plugin handling plus an agent dex with the no-plugin path). The 4.0.0 and earlier
+> prebuilt release assets predate it; the 4.1.0 resource rebuild includes both, so agent-only works
+> with this release (plugin injection is unaffected either way).
+
+`resource/jar/albatross.jar` bundles **all** plugin compileOnly dependencies (annotation, core,
+server, ocean + agent_lib_common/app_agent_lib), so `build-plugin` only needs that one jar. Build
+or refresh it after framework changes with:
+
+```bash
+cd albatross-java && ./gradlew albatrossJar      # writes ../resource/jar/albatross.jar
+# or: python3 script/build_albatross_jar.py
+```
+
+Plugin Gradle projects use the same artifact:
+
+```kotlin
+compileOnly(files("path/to/resource/jar/albatross.jar"))
+```
+
+The jar is compile-only and is never packaged into the plugin dex. A wheel built from a resource
+that contains `albatross.jar` ships only that jar: the four AARs stay as inputs for generating it
+and are not bundled (they are only included for old resources without `albatross.jar`). Extra
+dependencies go through `--classpath`; toolchain overrides are `--android-sdk`, `--javac`, `--d8`;
+`--dry-run --json` prints the resolved commands. Older resource packages without
+`albatross.jar` still fall back to the individual AARs plus `--framework-source` / `--classpath`.
+`inject` supports `--pid`, `--restart`, `--plugin-lib`, `--plugin-params`, `--plugin-flags`,
+`--skip-class-check` and `--dry-run` (validate + print the plan without touching a device).
+
+### 3.2 Get the `resource` package
+
+Skip this section when you installed a wheel above: the payload is already inside the package.
+For a source checkout or a `--slim` wheel, the `resource/` directory in git is not a complete
+runnable payload (it contains placeholders and possibly stale artifacts). Download the matching
+release assets (or build them) and lay them out like this:
 
 ```text
 resource/
@@ -95,7 +340,7 @@ resource/
 `device.client` pushes the server binary and library automatically the first time it runs.
 The host-side library uses the AARs from `resource/jar` when building the Java modules.
 
-### 3.2 Configure the client
+### 3.3 Configure the client
 
 Resolution order for the config file:
 
@@ -103,8 +348,9 @@ Resolution order for the config file:
 2. `albatross-python/albatross/albatross_config_local.toml`
 3. `~/.albatross/albatross_config.toml` (created on first use)
 
-`resource_dir` resolution order: the `resource_dir` key → `ALBATROSS_RESOURCE_DIR` →
-`<repo>/resource`.
+`resource_dir` resolution order: the `resource_dir` config key → `ALBATROSS_RESOURCE_DIR` →
+bundled payload inside the installed wheel → `<repo>/resource` (source checkout). The first
+existing directory wins; a configured path that does not exist is ignored with a warning.
 
 ```bash
 pip install -r albatross-python/requirements.txt
@@ -129,7 +375,7 @@ resource_dir = "/absolute/path/to/resource/"
 
 `get_device(Serial)` accepts a USB serial or a wireless endpoint such as `192.168.1.10:5555`.
 
-### 3.3 First injection
+### 3.4 First injection
 
 ```python
 import time
@@ -326,7 +572,7 @@ to `DexClassLoader` if memory loading fails.
 ```python
 import albatross
 
-albatross.__version__          # "4.0.0"
+albatross.__version__          # "4.9.0"
 albatross.get_device(serial)   # AlbatrossDevice; serial may be None (first device)
 albatross.get_cached_device(serial)
 albatross.remove_device(serial)
@@ -436,7 +682,7 @@ from albatross.app_client import AppClient, EventType, TraceScope
   log_path)`, `stop_native_trace()`, `native_trace_status()`, `native_trace_dump(max_bytes=0)`.
 - Native inspection: `get_modules(include_sys=False)`, `watch_func()`,
   `watch_library_load()`, `dump_native_method()`, `init_native_log()`.
-- Misc: `class_loaders()`, `add_not_trace_package()`, `unshell()`, `finish_unshell()`.
+- Misc: `class_loaders()`, `add_not_trace_package()`.
 
 ### 7.6 `SystemServerClient`
 
@@ -446,7 +692,7 @@ Obtained with `device.system_server_client`:
 `get_front_activity_quick()`, `get_all_processes()`, `start_activity()`, `start_app()`,
 `set_top_app()`, `force_stop_app()`, `set_intercept_all()`, `set_intercept_app()`,
 `add_watch_app()`, `set_app_android_id()`, `clear_uid()`, `get_version()`,
-`allow_app_permission()`, `mock_battery_info()`, `mock_lock()`, `stability_test()`.
+`allow_app_permission()`, `stability_test()`.
 
 ### 7.7 Connecting to an app process
 
@@ -692,8 +938,12 @@ system_agent/build/outputs/apk/debug/system_agent-debug.apk
 
 The root client consumes `resource/agent/app_agent.dex` and
 `resource/agent/system_server.dex` (single dex files, not APKs). The release package ships
-prebuilt ones; if you rebuild the agents yourself, merge the APK's `classes*.dex` into a single
-dex with your build tooling and update `resource/agent/` before running the client.
+prebuilt ones; if you rebuild the agents yourself, run `python3 script/build_agent_dex.py`
+after the gradle build. It merges the APK's `classes*.dex` into one raw dex with the SDK's
+`d8` (`--check` verifies the files without building). Copying an APK over these `.dex` files
+still loads, but ART inflates the deflated `classes*.dex` entries into anonymous memory: the
+injected process then has no file-backed mapping of the agent dex, so maps/sha256 based
+verification of what was loaded fails.
 
 The default and tested build mode for this repository is AAR mode. `settings.gradle.kts` also
 contains a source-mode hook (`project.albatross.dir`), but this repository does not ship the

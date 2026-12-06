@@ -1,6 +1,6 @@
 # AlbatrossServer
 
-[English](README.md) · 版本 **4.0.0**
+[English](README.md) · 版本 **4.9.0**
 
 AlbatrossServer 是一个基于 root 的 Android 动态插桩框架。它把 agent 注入到应用进程（可选注入
 `system_server`），在每个进程内提供一套行协议 RPC 服务，宿主机上的 Python 程序据此完成整条工作流：
@@ -19,14 +19,17 @@ attach / spawn 注入、Java / native hook、trace、进程内 C 模块、内存
 | 应用控制 | `device.start_app()`、`stop_app()`、`install_if_not_exist()`、`uninstall_package()`、`silence_install()`、`get_user_packages()`、`get_package_uid()` | 常规设备/应用自动化 |
 | attach 注入 | `device.attach()`、`attach_with_plugins()`、`attach_with_plugin_ids()` | 注入已经在运行的 Java 进程 |
 | spawn 注入 | `device.launch_fast()`、`launch_with_plugins()`、旧接口 `launch()` | 启动目标时插件已经登记好 |
+| launch 二级过滤 | `device.attach(processes=..., component_types=...)`、`device.launch_fast(processes=..., component_types=...)`、`client.set_intercept_filter()` | uid 命中后再按包名 / 进程名（glob、`!` 排除）/ 组件类型（进程创建原因）收窄；不命中完全不广播 |
 | 插件管理 | `device.register_plugin()`、`reload_plugin()`、`remove_plugin()`、`add_plugin_rule()`、`client.clear_plugins()` | 推送 / 登记 / 更新 / 删除插件 |
+| 命名空间 | `albatross namespace show|set|random|reset|map|cache`、`inject --namespace/--random-namespace/--namespace-seed` | 发布期或按次改写框架包名，并与载荷里的类名保持一致 |
 | Java 指令级 hook | `app.hook_method()`、`unhook_method()`、`hook_class()`、`unhook_class()`、`find_method()` | 按 dex-PC 窗口或整个类 hook |
 | 免签名动态 hook | `app.dyn_hook_method()`、`dyn_hook_method_return()`、`dyn_unhook_method()`、`dyn_hook_class()`、`dyn_unhook_class()` | trampoline 路线，不改调用方代码 |
 | hook 命中记录 | `app.hook_events_enable()`、`hook_events_status()`、`hook_events_pull()`、`hook_events()`、`hook_events_clear()` | 从进程内环形缓冲结构化拉取命中记录 |
 | Java 方法级 trace | `app.trace_call()`、`trace_return()`、`trace_keyword()`、`trace_string()`、`stop_trace()`、`set_trace_timeout()`、`set_trace_max_events()`、`trace_status()`、`trace_java_method()`、`untrace_java_method()`、`java_method_trace_status()` | 基于 OceanTracker 的方法级执行追踪 |
 | native trace | `app.trace_native_function()`、`stop_native_trace()`、`native_trace_status()`、`native_trace_dump()` | call/ret/exec/block 事件，含寄存器与访存字节 |
 | native 信息 | `app.get_modules()`、`app.get_functions()`、`app.watch_func()`、`app.watch_library_load()`、`app.dump_native_method()` | 模块/函数发现与库加载通知 |
-| CModule | `app.cmodule_run/compile/call/call_v/get_symbol/free/run_isolated/...` | 在目标进程内用 tcc 编译并运行 C |
+| CModule | `app.cmodule_run/compile/call/call_v/get_symbol/free/run_isolated/...` | 在目标进程内用 tcc 编译并运行 C（内嵌 `jni.h`，支持 `AlbJavaHook*` C 侧 hook Java 与 `AlbJavaCall*` 主动调用 Java） |
+| CModule 上设备前自检 | `albatross cmodule lint <file|-> --arch`、`albatross cmodule compile <file|-> -s SERIAL`、`client.cmodule_compile_check()` | 主机离线 clang lint（虚拟头随 wheel 打包）+ 根服务 fork 真 tcc 编译（不注入任何 app），部署脚本前先抓语法/类型/未解析符号 |
 | 无 Java VM 进程加载 JVM | `client.load_jvm()`（根客户端与注入客户端都支持） | 给原生进程创建 JVM，之后可加载 dex / 插件 |
 | system_server | `device.system_server_client`、`device.load_system_plugin()`、`client.set_system_server_agent()` | 规则/拦截管理与系统插件 |
 | 反检测 / 隐藏 | `AlbatrossInitFlags.FLAG_ANTI_DETECTION`、`InjectFlag.MEMFD`、`InjectFlag.WXORX`、`client.support_extend_kpm()`、`client.hide_path()`、`client.redirect_path()` | 降低注入痕迹；可选 KPM 支持 |
@@ -44,8 +47,7 @@ attach / spawn 注入、Java / native hook、trace、进程内 C 模块、内存
 ### 设备端
 
 - **Root 权限**（Magisk / APatch / KernelSU）。`su -c id` 必须返回 `uid=0`。
-- **Android 7.0（API 24）及以上**。支持/参考范围是 Android 7–15；更高版本或厂商 ROM 可能可用，
-  但不做保证，`system_server` 内部实现差异需要按 ROM 处理。
+- **Android 8.0（API 26）及以上**（API < 26 运行期主动拒载）。已验证覆盖 **Android 8.0–17（API 26–37，含 16KB 页设备）**；厂商 ROM 的 `system_server` 内部实现差异需要按 ROM 容错处理。
 - ABI：`arm64-v8a`、`armeabi-v7a`、`x86_64`、`x86`。
 - **目标进程里不能有 LSPosed**。`launch` / `launch_fast` 启动前先禁用它；`attach` 前也要确认它
   没有被注入。先调用 `client.is_lsposed_injected()` 检查。
@@ -55,7 +57,8 @@ attach / spawn 注入、Java / native hook、trace、进程内 C 模块、内存
 ### 宿主机
 
 - **Python 3.10+** —— 包内使用了 `str | None`（PEP 604）运行时注解。
-- `pip install -r albatross-python/requirements.txt`（`toml`、`watchdog`）。
+- 直接安装 wheel（见 3.1）；源码运行则执行
+  `pip install -r albatross-python/requirements.txt`（`toml`、`watchdog`）。
 - `adb` 在 `PATH` 中，或在配置里设置 `adb_path`。
 - 主要验证平台是 Linux；Windows 有代码分支但未定期验证。
 
@@ -63,10 +66,185 @@ attach / spawn 注入、Java / native hook、trace、进程内 C 模块、内存
 
 ## 3. 快速开始
 
-### 3.1 准备 `resource`
+### 3.1 安装 Python 客户端
 
-仓库里的 `resource/` 不是完整可运行载荷（含占位文件，也可能有陈旧产物）。请从对应版本 Release
-下载资源（或自行构建），目录结构如下：
+发行包名是 `albatross-server`，安装后的命令是 `albatross`，导入包名仍是 `albatross`。
+
+**从 wheel 安装（推荐）。** wheel 自带 Android 载荷（四个 ABI 的 `albatross_server` +
+`libalbatross_base.so`、两个 agent dex 和 demo 插件）：
+
+```bash
+python3 script/build_wheel.py
+python3 -m pip install dist/albatross_server-4.9.0-py3-none-any.whl
+albatross doctor
+```
+
+`script/build_wheel.py` 会校验载荷、跑离线测试、校验 wheel 内容与元数据，并先在一次性 venv 里
+安装自检，最后打印产物路径。打包前还会断言载荷一致性：`albatross.jar` 必须包含全部 AAR 类，
+且 AAR 声明的每个 native 方法都必须在随包的 `libalbatross_base.so` 中存在
+（`--skip-payload-check` 可跳过）。常用选项：
+
+```bash
+python3 script/build_wheel.py --resource resource_v4.0_20261020.zip  # 用 Release 压缩包打载荷
+python3 script/build_wheel.py --slim          # 只装客户端，载荷由 ALBATROSS_RESOURCE_DIR 提供
+python3 script/build_wheel.py --no-tests --keep-stage
+```
+
+离线测试是纯 `unittest`：`python3 -m unittest discover -s tests -t .`（不需要设备或网络）。
+
+**从源码目录安装。** 当 `resource/` 里有载荷时，`pip install .` 也会把它打进 wheel；否则按 3.3
+安装依赖并用 `PYTHONPATH` 指向源码树。
+
+安装后提供的命令：
+
+```bash
+albatross build-info                   # 本 wheel 基于的 server/albatross/android 提交
+albatross doctor                       # 载荷、配置、adb、设备自检
+albatross resources [--json]           # 打印并校验解析到的资源目录
+albatross unpack-resources ./resource  # 把 wheel 内置载荷导出到目录
+albatross inject <package> --plugin ./myplugin --mode attach  # 源码目录：编译+类名发现+缓存
+albatross build-plugin <源> -o Plugin.dex   # 同时写 Plugin.dex.json
+albatross inject <package> --plugin Plugin.dex --mode attach|launch   # 类名从 Plugin.dex.json 读
+albatross inject <package> --plugin Plugin.dex --plugin-class <class> --mode attach|launch  # 显式指定
+albatross inject <package>             # 只注入 app_agent，然后进入 RPC 控制台
+```
+
+`--json` 和 `<output>.json` sidecar 都按 UTF-8 输出（`ensure_ascii=False`）：中文源码路径、
+manifest 的 `plugin_name`/`description` 等保持原文，不再显示成 `\uXXXX`。
+
+编译并注入 Java 插件：
+
+```bash
+# 编译 demo 插件（也支持单个 .java / 源码目录）为裸 dex
+albatross build-plugin albatross-java/plugin_demo/src/main/java -o DemoPlugin.dex
+
+# attach 到运行中的进程，或注册规则后经 system_server 冷启动
+# （入口类从 DemoPlugin.dex.json 读；要覆盖就加 --plugin-class）
+albatross inject qing.albatross --plugin DemoPlugin.dex --mode attach
+albatross inject qing.albatross --plugin DemoPlugin.dex --mode launch
+albatross inject qing.albatross --plugin DemoPlugin.dex \
+  --plugin-class qing.albatross.plugin.app.DemoPlugin --mode attach   # 显式覆盖
+```
+
+`--plugin` 也可以直接收 Java 源文件/目录：CLI 用 javac+d8 编译、自动发现 `AlbatrossPlugin`
+入口类（先扫 class，再用 `AndroidManifest.xml` 消歧），按内容指纹缓存在
+`~/.cache/albatross/plugin-dex`，然后一步注入：
+
+```bash
+albatross inject qing.albatross --plugin ./myplugin --mode attach
+albatross inject qing.albatross --plugin ./myplugin --plugin-class demo.MyPlugin
+albatross inject qing.albatross --plugin ./myplugin --rebuild   # 忽略缓存强制重编
+albatross inject qing.albatross --plugin ./myplugin --dry-run --json
+```
+
+`--plugin-class` 只选入口类，不影响缓存的 dex；缓存按源码保留最近 5 份
+（`ALBATROSS_PLUGIN_CACHE_KEEP`），更旧且超过 `ALBATROSS_PLUGIN_CACHE_MIN_AGE`（默认 1 小时）
+未使用的会被清理。
+
+`build-plugin` 默认就用同一份内容寻址缓存（无需加旗标；源码没改约 0.1s 命中）；
+`--no-cache` 强制重编、`--rebuild` 重建一次。`-o out.dex` 把 dex（和 sidecar）从缓存复制到输出，
+省略 `-o` 时仍落在源码旁。`--no-metadata`、`--require-plugin-class` 与
+`--android-sdk`/`--javac`/`--d8` 等工具链参数在缓存/源码构建路径同样生效。
+
+插件在 Gradle 工程里时，工程内依赖不用再手写 `--classpath`：`build-plugin` 读模块的
+`build.gradle(.kts)` 与最近的 `settings.gradle(.kts)`，把 `implementation`/`api`/`runtimeOnly` 的
+`project(":x")` 依赖（递归）编进 dex，`compileOnly` 的只进 javac classpath。关闭识别用
+`--no-gradle-deps`；构建根不在插件模块上方时用 `--gradle-settings PATH`。
+
+源码构建只支持 Java：外部 Maven 坐标（`"g:a:v"`）、`res/`（aapt2）、Kotlin/AIDL 不解析；
+外部 jar 用 `--classpath` 传，或先用 Gradle/`script/build_plugin_dex.py` 产出 dex 再注入。
+
+wheel 内嵌 `albatross/_build_info.json`：server、AlbatrossAndroid 以及（resource 带清单时的）
+native Albatross 提交 + payload SHA-256。用 `albatross build-info [--json]` 或
+`albatross doctor --json` 的 `.provenance` 查看；发布构建可加
+`script/build_wheel.py --require-provenance --require-clean`，`--vcs-version` 仅给开发 wheel
+生成 PEP 440 local version（PyPI 不接受 local version）。
+
+插件参数是可选的：不给 `--plugin` 时只注入 app_agent（内置 AppApi 的 RPC 直接可用），适合
+不写插件、只调试 RPC 的场景。stdin 是终端时注入后进入交互式 RPC 控制台（`-i` 强制、
+`--no-interactive` 关闭；`-c/--command` 执行命令后退出）：
+
+```bash
+albatross inject qing.albatross -s <serial>          # attach + 控制台
+albatross inject qing.albatross --mode launch        # 冷启动 + 控制台
+albatross inject qing.albatross -c 'rpc getuid' -c 'methods'
+albatross rpc qing.albatross -s <serial>             # 只连已注入进程（不重复注入）
+albatross rpc qing.albatross -s <serial> --inject-if-needed   # 未注入时先补注入 agent
+albatross rpc qing.albatross -s <serial> --list-processes --json   # 多进程候选
+albatross rpc qing.albatross -s <serial> --process search --json -c 'rpc getuid'
+albatross rpc qing.albatross -s <serial> --json -c 'ping'
+albatross rpc qing.albatross -s <serial> --subscribe --json -c 'listen 10'
+albatross rpc qing.albatross -s <serial> --transcript run.jsonl --events events.jsonl -c 'ping'
+albatross rpc qing.albatross -s <serial> --lock --keep-forward -c 'ping'
+printf 'ping\nrpc getuid\n' | albatross rpc qing.albatross -s <serial>
+```
+
+控制台命令：`methods [--offset N] [--limit N] [--names-only] [pattern]`（方法名与签名）、
+`describe <method>`（签名/参数/method id/是否动态/可直接复制的用法）、`ping`（cheap RPC 往返耗时）、
+`refresh`（CModule/插件运行期注册 RPC 后重拉 API 表；直接调未知方法也会自动 refresh 一次）、
+`rpc [--raw] [--timeout S] [--args JSON] <method> [args...]`（`call` 别名）、
+`subscribe [pattern]`/`unsubscribe`/`listen [SECONDS]`（独立连接订阅 app 广播）、`processes`
+（`pids` 别名）/ `connect <pid|#index|name>`（多进程切换）、`reconnect`（app 重启后按包名重发现、
+必要时补注入 agent 并重连）、`info`、`verbose on|off`、`quit`。空行只重新显示提示符；
+`quit`/`exit`/Ctrl-D 退出时打印 `detached from <target>:<pid>` 和可复制的
+`albatross rpc <target> --pid <pid> -s <serial>` 重连命令（`--json` 改为带 `reattach` 的
+`exit` 事件）。
+
+多进程选择：attach 会注入包内所有 Java 进程，控制台只连一个。默认优先主进程（完整进程名或 comm
+等于包名）；只有一个进程直接用；否则返回 `ambiguous_process`（退出码 2）并列出候选（`--first`
+可显式选第一个）。`--process` 支持 pid、`#N`（1 起）、完整进程名、`:` 后短名（`search` 命中
+`pkg:search`，优先于包名子串）或唯一子串；`inject --mode attach --process ...` 只注入选中的 pid。
+完整进程名从 `/proc/<pid>/cmdline` 读取（`uid_processes` 的 comm 会被内核截到 15 字符）。
+
+调用中途断线默认只对只读方法（`get_*`/`is_*`/`list_*`/`dump_*`/`*_status`/`ping`）自动重连并
+重试一次；有副作用的方法需要 `--retry-unsafe`（可能已执行过一次）。终端下提示符带
+`target:pid`，支持 Tab 补全，历史保存在 `~/.albatross/console_history`（`--no-history` 关闭）。
+参数按服务端下发的签名转换：`42`/`0x10`、`true|false`、`1.5`、普通字符串、`'{"k":1}'`（JSON）、
+`hex:0102ff`（bytes）、单字符（char）；`--args '[1, "text"]'` 直接传 JSON 数组。
+
+`--json` 输出 JSON Lines（`connect`/`rpc`/`broadcast`/`reconnect`/`listen`/`error` 事件），
+客户端日志和交互提示符都转到 stderr，stdout 可按行解析；错误带 `code`（`usage`/`no_process`/
+`not_injected`/`ambiguous_process`/`payload_capability`/`device_busy` 等）、`processes` 候选和
+attach 的 `failures`。退出码：0 成功 / 1 运行期失败 / 2 用法或进程选择 / 3 设备被占 / 4 无进程
+或未注入 / 6 设备离线。`-c/--command`、`--command-file FILE`（`-` = stdin）和管道 stdin 执行
+批量；`--fail-fast` 遇错停止，`--timing` 附往返耗时；`--transcript FILE`（`--transcript-append`，
+0600）和 `--events FILE`（JSONL 广播事件带时间戳）落盘；`--keep-forward` 保留 adb forward 复用；
+`--lock` 通过 `script/device_lock.sh` 占用设备（`ALBATROSS_DEVICE_LOCK` 指定路径）。
+`--no-interactive` 不进入控制台（`rpc` 无命令时只连接并报告），`--connect-timeout` 控制等待
+app RPC 端点的秒数；`--activity` 可指定无插件 `--mode launch` 启动的 Activity。
+
+> 只注入 agent 依赖运行期支持（`android_load_plugin` 的 null 插件处理 + 带 no-plugin 分支的
+> agent dex）。4.0.0 及更早的预编译资源早于该改动；4.1.0 重建了 resource（含两项修复），
+> agent-only 可直接使用；插件注入不受影响。
+
+
+`resource/jar/albatross.jar` 把插件的**全部** compileOnly 依赖（annotation/core/server/ocean +
+agent_lib_common/app_agent_lib）合并成一个 jar，`build-plugin` 只需要它。框架改动后重新生成：
+
+```bash
+cd albatross-java && ./gradlew albatrossJar      # 写出 ../resource/jar/albatross.jar
+# 或：python3 script/build_albatross_jar.py
+```
+
+插件 Gradle 工程直接依赖同一个产物：
+
+```kotlin
+compileOnly(files("path/to/resource/jar/albatross.jar"))
+```
+
+该 jar 只用于编译，不会打进插件 dex。资源里已有 `albatross.jar` 时，wheel 只打包这个 jar，
+四个 AAR 仅作为生成 jar 的输入，不再重复打包（只有旧资源没有 `albatross.jar` 时才回退包含
+AAR）。额外依赖用 `--classpath`；工具链可用 `--android-sdk`/`--javac`/`--d8` 覆盖；
+`--dry-run --json` 只打印命令。旧资源包没有 `albatross.jar` 时仍回退到各 AAR +
+`--framework-source`/`--classpath`。`inject` 支持 `--pid`、`--restart`、`--plugin-lib`、
+`--plugin-params`、`--plugin-flags`、`--skip-class-check` 和 `--dry-run`（只校验并打印计划，
+不连设备）。
+
+### 3.2 准备 `resource`
+
+如果上面装的是 wheel，可以跳过本节：载荷已经打包在安装目录里。源码运行或使用 `--slim` wheel
+时，仓库里的 `resource/` 不是完整可运行载荷（含占位文件，也可能有陈旧产物）。请从对应版本
+Release 下载资源（或自行构建），目录结构如下：
 
 ```text
 resource/
@@ -89,7 +267,7 @@ resource/
 第一次访问 `device.client` 时，客户端会自动把 server 二进制与 so 推到设备。宿主机侧编译 Java
 模块时使用 `resource/jar` 里的 AAR。
 
-### 3.2 配置客户端
+### 3.3 配置客户端
 
 配置文件查找顺序：
 
@@ -98,7 +276,8 @@ resource/
 3. `~/.albatross/albatross_config.toml`（首次使用自动创建）
 
 `resource_dir` 查找顺序：配置项 `resource_dir` → 环境变量 `ALBATROSS_RESOURCE_DIR` →
-仓库下的 `resource/`。
+安装后的 wheel 内置载荷 → 仓库下的 `resource/`（源码运行）。取第一个存在的目录；配置了但不
+存在的路径会打警告并被忽略。
 
 ```bash
 pip install -r albatross-python/requirements.txt
@@ -123,7 +302,7 @@ resource_dir = "/absolute/path/to/resource/"
 
 `get_device(serial)` 支持 USB serial，也支持无线地址（如 `192.168.1.10:5555`）。
 
-### 3.3 第一次注入
+### 3.4 第一次注入
 
 ```python
 import time
@@ -316,7 +495,7 @@ dex 加载；4.0.0 已支持 APK/JAR 容器，内存加载失败时会回退 `De
 ```python
 import albatross
 
-albatross.__version__          # "4.0.0"
+albatross.__version__          # "4.9.0"
 albatross.get_device(serial)   # AlbatrossDevice；serial 为 None 时取第一台设备
 albatross.get_cached_device(serial)
 albatross.remove_device(serial)
@@ -425,7 +604,7 @@ from albatross.app_client import AppClient, EventType, TraceScope
   log_path)`、`stop_native_trace()`、`native_trace_status()`、`native_trace_dump(max_bytes=0)`。
 - native 信息：`get_modules(include_sys=False)`、`watch_func()`、`watch_library_load()`、
   `dump_native_method()`、`init_native_log()`。
-- 其它：`class_loaders()`、`add_not_trace_package()`、`unshell()`、`finish_unshell()`。
+- 其它：`class_loaders()`、`add_not_trace_package()`。
 
 ### 7.6 `SystemServerClient`
 
@@ -435,7 +614,7 @@ from albatross.app_client import AppClient, EventType, TraceScope
 `get_front_activity_quick()`、`get_all_processes()`、`start_activity()`、`start_app()`、
 `set_top_app()`、`force_stop_app()`、`set_intercept_all()`、`set_intercept_app()`、
 `add_watch_app()`、`set_app_android_id()`、`clear_uid()`、`get_version()`、
-`allow_app_permission()`、`mock_battery_info()`、`mock_lock()`、`stability_test()`。
+`allow_app_permission()`、`stability_test()`。
 
 ### 7.7 连接应用进程
 
@@ -671,8 +850,11 @@ system_agent/build/outputs/apk/debug/system_agent-debug.apk
 ```
 
 根客户端消费的是 `resource/agent/app_agent.dex` 与 `resource/agent/system_server.dex`
-（单 dex 文件，不是 APK）。Release 包自带预构建版本；如果自行重建 agent，需要把 APK 里的
-`classes*.dex` 合并成一个 dex 并更新 `resource/agent/`，再运行客户端。
+（单 dex 文件，不是 APK）。Release 包自带预构建版本；如果自行重建 agent，gradle 构建后跑
+`python3 script/build_agent_dex.py`——它用 SDK 的 `d8` 把 APK 里的 `classes*.dex` 合并成
+单个裸 dex（`--check` 只校验不生成）。把 APK 原样拷成这些 `.dex` 虽然也能加载，但 ART 会把
+deflate 的 `classes*.dex` 解进匿名内存：注入进程里没有该 dex 的文件映射，按 maps/sha256
+校验"加载了哪个 agent"的工具会误判成没加载。
 
 本仓库默认且验证过的是 AAR 模式。`settings.gradle.kts` 里也保留了源码模式入口
 （`project.albatross.dir`），但本仓库不包含 Albatross core 源码；除非你自己维护那棵源码树，
