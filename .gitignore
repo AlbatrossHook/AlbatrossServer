@@ -207,3 +207,9 @@ marimo/_lsp/
 __marimo__/
 albatross-python/albatross/albatross_config_local.toml
 .idea
+
+# albatross wheel build staging (payload copied from resource/ by script/build_wheel.py)
+albatross-python/albatross/_resources/
+
+# Generated plugin compileOnly bundle (cd albatross-java && ./gradlew albatrossJar)
+resource/jar/albatross.jar

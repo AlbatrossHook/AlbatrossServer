@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "albatross-server"
+dynamic = ["version"]
+description = "Albatross Android runtime hook framework: host-side Python client, injection, RPC and tracing"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "QingWan", email = "qingwanmail@foxmail.com" }]
+keywords = ["android", "hook", "frida", "instrumentation", "rpc", "reverse-engineering"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Debuggers",
+]
+dependencies = [
+  "toml>=0.10",
+  "watchdog>=2.0",
+]
+
+[project.scripts]
+albatross = "albatross.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "albatross-python" }
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["albatross-python"]
+include = ["albatross", "albatross.*"]
+
+[tool.setuptools.package-data]
+albatross = ["albatross_config.toml", "_build_info.json"]
+
+[tool.setuptools.dynamic]
+version = { file = ["VERSION"] }
