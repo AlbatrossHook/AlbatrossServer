@@ -132,6 +132,22 @@ class SystemServerClient(BaseClient):
     """
 
   @rpc_api
+  def set_intercept_filter(self, uid: int, pkg: str | None, processes: str | None,
+      types: str | None) -> bool:
+    """
+    launch 注入的二级过滤：uid 命中后按 (包名, 进程名, 组件类型) 收窄。
+
+    Args:
+        uid (int): 目标 uid（与 set_intercept_app 返回的 uid 同一个键）
+        pkg (str | None): 过滤项挂靠的包名；None 表示对该 uid 的所有包生效
+        processes (str | None): 逗号分隔的进程规格（main、:remote、glob、! 排除）
+        types (str | None): 逗号分隔的组件类型（activity/service/broadcast/provider/restart/...）
+
+    Returns:
+        bool: agent 是否接受该规格（旧 agent 没有这个 RPC 时调用会直接报错）
+    """
+
+  @rpc_api
   def force_stop_app(self, pkg: str) -> bool:
     """
     强制停止应用
@@ -172,14 +188,6 @@ class SystemServerClient(BaseClient):
 
   @rpc_api
   def allow_app_permission(self, pkg: str, permission_name: str, uid: int) -> str:
-    pass
-
-  @rpc_api
-  def mock_battery_info(self, on: bool) -> void:
-    pass
-
-  @rpc_api
-  def mock_lock(self) -> bool:
     pass
 
   @rpc_api

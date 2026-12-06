@@ -20,7 +20,7 @@ from .rpc_client import RpcClient, byte, read_string
 from .rpc_client import rpc_api, broadcast_api, void, ByteEnum
 from .rpc_common import RpcCallException
 from .rpc_common import u32, long, logger
-from .inject_client import JvmFlag, JvmLoadResult
+from .inject_client import JvmFlag, JvmLoadResult, CModuleCompileResult
 from .wrapper import cached_class_property
 
 
@@ -281,7 +281,7 @@ class InjectFlag(IntFlag):
   MEMFD = 0x80
   # W^X 模式：目标进程的 seccomp 策略禁 RWX（mprotect 的 W|X 组合）时必须置位——
   # 代码写改走 /proc/self/mem 免翻转后端、目标入口只写单字补丁，否则装 hook 会让
-  # minijail 直接 abort 目标进程。机制见 doc/framework_feedback/req-wxorx-seccomp-no-rwx-20261009.md
+  # minijail 直接 abort 目标进程（目标装了 WXORX/seccomp 类保护、拒绝加载 RWX 段）。
   WXORX = 0x100
 
 
@@ -337,8 +337,17 @@ class DexLoadResult(ByteEnum):
   METHOD_NO_FIND = 7
   DEX_SYSTEM_SERVER_ERR = 9
   DEX_PROCESS_SLEEPING = 10
+  # 端点/worker 已起来（native 表在），但 Java 侧 RPC 表没注册（没有 init/get_version）：
+  # 首次 Java 初始化在 createServer 之后失败留下的半初始化进程，之后每次 load_dex 都被
+  # refuse-re-init，只能重启目标进程。值故意放在 DEX_LOAD_SUCCESS 之前
+  # （老调用方按 `>= DEX_LOAD_SUCCESS` 判成功）。见
+  
+  DEX_HALF_INIT = 11
   DEX_LOAD_SUCCESS = 20
   DEX_ALREADY_LOAD = 21
+  # 零 ClassLoader 装载：同路径 dex 内容变了，但类名已钉在旧 Class 上（同一 loader
+  # 内不可重定义）=> 必须重启目标进程再注入。
+  DEX_NEED_RESTART = 22
 
 
 class SetResult(ByteEnum):
@@ -349,6 +358,8 @@ class SetResult(ByteEnum):
   DATA_ERR = 4
   SET_CHANGE = 5
   MISS_INFO = 6
+  # 过滤规格没下到 system_server（旧 agent 没有 set_intercept_filter，或 agent 拒绝）
+  SET_FILTER_ERR = 7
 
 
 class MountResult(ByteEnum):
@@ -386,6 +397,69 @@ class ShellExecResult(object):
     return f'exit:{self.exit_code}'
 
 
+# 命名空间改写产物的缓存目录名（与 native `alb_ns_cache_dir` 的 `/.albatross_ns` 一致）。
+NS_CACHE_DIR_NAME = '.albatross_ns'
+
+
+def namespace_cache_root(path) -> 'Path':
+  """命名空间缓存的共享根：锚路径里第一层 `<...>/.albatross_ns/` **之前**的目录。
+
+  与 native `alb_ns_shared_root_len()`（src/server/albatross_server_impl.cpp）同口径：
+  锚里出现第一段完整路径段 `.albatross_ns` 就截断到它之前，没有该段时退回 `parent`。
+
+  为什么需要：调用方可能把**产物路径**再当输入下发（Manager 重连时拿
+  `prepare_core` 的第 0 行调 `set_app_agent`，于是输入形如
+  `<root>/.albatross_ns/<ns>/app_agent.dex.<hash>.dex`）。若仍取它的 `parent` 当缓存根，
+  缓存根会逐次嵌套（`<root>/.albatross_ns/<ns>/.albatross_ns/<ns>/…`）：缓存永不命中、
+  路径单调增长，最后超出设备端 1024 字节缓冲报 path too long。历史脏状态同此自愈。
+
+  只认完整路径段（`foo.albatross_ns` 不算）；路径本身以 `.albatross_ns` 开头
+  （相对路径的首段）时同理截断到当前目录。
+  """
+  from pathlib import Path
+  path = Path(path)
+  parts = path.parts
+  for index, part in enumerate(parts):
+    if part != NS_CACHE_DIR_NAME:
+      continue
+    if index == 0:  # 相对路径首段就是缓存目录本身 -> 根在当前目录
+      return Path('.')
+    return Path(*parts[:index])
+  return path.parent
+
+
+def namespace_cache_dir(path, namespace) -> 'Path':
+  """`<共享根>/.albatross_ns/<namespace>/`（两处本地回退的缓存目录，唯一算法）。"""
+  return namespace_cache_root(path) / NS_CACHE_DIR_NAME / namespace
+
+
+def read_host_dex(path, what='dex'):
+  """本地回退读主机文件；读不到时抛带明确文案的 `DexNamespaceError`。
+
+  本地回退只做主机侧文件 I/O：传设备路径（`/data/local/tmp/...`）时主机上多半不存在，
+  裸 `Path.read_bytes()` 抛的 `FileNotFoundError`/`IsADirectoryError` 不在
+  `DexNamespaceError`/`RpcCallException` 体系内，调用方无法按类型处理。这里统一成
+  `DexNamespaceError`，并在文案里点名"需要根服务"（唯一能读设备路径的路径）。
+  P4 载荷例外：`native_plan` 存在时客户端固定走 host 改写（旧 server 不认 P4），
+  所以设备路径在 P4 模式下也不可用，即使根服务在运行。
+  """
+  import os
+  from pathlib import Path
+  from . import dex_namespace
+  if not os.path.isfile(path):
+    raise dex_namespace.DexNamespaceError(
+      f'cannot read {what} {path!r}: the local namespace fallback only supports '
+      'host files; device paths need a running albatross root server '
+      '（本地回退只支持主机路径；设备路径需要根服务）')
+  try:
+    return Path(path).read_bytes()
+  except OSError as exc:
+    raise dex_namespace.DexNamespaceError(
+      f'cannot read {what} {path!r}: the local namespace fallback only supports '
+      f'host files; device paths need a running albatross root server '
+      f'（本地回退只支持主机路径；设备路径需要根服务）: {exc}') from exc
+
+
 class AlbatrossClient(RpcClient):
   lib_path = None
   class_name = None
@@ -394,10 +468,10 @@ class AlbatrossClient(RpcClient):
   def get_process_isa(self, pid: int) -> RunTimeISA:
     """
     获取指定进程的指令集架构
-
+    
     Args:
         pid (int): 进程ID
-
+    
     Returns:
         RunTimeISA: 运行时指令集架构
     """
@@ -406,19 +480,19 @@ class AlbatrossClient(RpcClient):
   def get_service_isa(self) -> RunTimeISA:
     """
     获取服务的指令集架构
-
+    
     Returns:
         RunTimeISA: 运行时指令集架构
     """
 
   @rpc_api
-  def get_process_pid(self, process_name: str):
+  def get_process_pid(self, process_name: str) -> int:
     """
     根据进程名获取进程ID
-
+    
     Args:
         process_name (str): 进程名称
-
+    
     Returns:
         int: 进程ID，如果未找到返回-1
     """
@@ -435,12 +509,12 @@ class AlbatrossClient(RpcClient):
       temp_dir: str | None = None) -> InjectResult:
     """
     向指定进程注入Albatross
-
+    
     Args:
         pid (int): 目标进程ID
         flags (InjectFlag): 注入标志，默认为KEEP|UNIX
         temp_dir (str | None): 临时目录路径
-
+    
     Returns:
         InjectResult: 注入结果
     """
@@ -449,10 +523,10 @@ class AlbatrossClient(RpcClient):
   def set_2nd_arch_lib(self, lib_path: str) -> SetResult:
     """
     设置第二架构库路径
-
+    
     Args:
         lib_path (str): 库文件路径
-
+    
     Returns:
         bool: 是否设置成功
     """
@@ -461,10 +535,10 @@ class AlbatrossClient(RpcClient):
   def set_arch_lib(self, lib_path: str) -> SetResult:
     """
     设置架构库路径
-
+    
     Args:
         lib_path (str): 库文件路径
-
+    
     Returns:
         bool: 是否设置成功
     """
@@ -473,7 +547,7 @@ class AlbatrossClient(RpcClient):
   def inject(self, pid: int, flags: int, data: bytes, lib_path: str, entry_name: str, temp_dir: str) -> InjectResult:
     """
     注入自定义代码到指定进程
-
+    
     Args:
         pid (int): 目标进程ID
         flags (int): 注入标志
@@ -481,7 +555,7 @@ class AlbatrossClient(RpcClient):
         lib_path (str): 库文件路径
         entry_name (str): 入口点名称
         temp_dir (str): 临时目录路径
-
+    
     Returns:
         InjectResult: 注入结果
     """
@@ -500,7 +574,7 @@ class AlbatrossClient(RpcClient):
       plugin_class: str, plugin_params: str, plugin_flags: int) -> DexLoadResult:
     """
     加载插件到指定进程
-
+    
     Args:
         pid (int): 目标进程ID
         app_agent_dex (str): 应用代理DEX文件路径
@@ -514,7 +588,7 @@ class AlbatrossClient(RpcClient):
         plugin_class (str): 插件类名
         plugin_params (str): 插件参数
         plugin_flags (int): 插件标志
-
+    
     Returns:
         DexLoadResult: DEX加载结果
     """
@@ -523,11 +597,11 @@ class AlbatrossClient(RpcClient):
   def load_plugin_by_id(self, pid: int, plugin_id: int) -> DexLoadResult:
     """
     根据插件ID加载插件
-
+    
     Args:
         pid (int): 目标进程ID
         plugin_id (int): 插件ID
-
+    
     Returns:
         DexLoadResult: DEX加载结果
     """
@@ -536,10 +610,10 @@ class AlbatrossClient(RpcClient):
   def get_address(self, pid: int) -> str:
     """
     获取指定进程的地址信息
-
+    
     Args:
         pid (int): 进程ID
-
+    
     Returns:
         str: 地址信息
     """
@@ -549,14 +623,14 @@ class AlbatrossClient(RpcClient):
       arg_int: int) -> DexLoadResult:
     """
     加载系统插件
-
+    
     Args:
         plugin_dex (str): 插件DEX文件路径
         plugin_lib (str): 插件库文件路径
         plugin_class (str): 插件类名
         plugin_params (str): 插件参数
         arg_int (int): 整数参数
-
+    
     Returns:
         DexLoadResult: DEX加载结果
     """
@@ -570,7 +644,7 @@ class AlbatrossClient(RpcClient):
       plugin_params: str | None, arg_int: int) -> SetResult:
     """
     注册插件
-
+    
     Args:
         plugin_id (int): 插件ID
         plugin_dex (str | None): 插件DEX文件路径
@@ -578,7 +652,7 @@ class AlbatrossClient(RpcClient):
         plugin_class (str): 插件类名
         plugin_params (str | None): 插件参数
         arg_int (int): 整数参数
-
+    
     Returns:
         SetResult: 设置结果
     """
@@ -587,11 +661,11 @@ class AlbatrossClient(RpcClient):
   def delete_plugin(self, plugin_id: int, affect_exist: bool = False) -> byte:
     """
     删除插件
-
+    
     Args:
         plugin_id (int): 插件ID
         affect_exist(bool): 是否对已经注入的app生效
-
+    
     Returns:
         byte: 删除结果
     """
@@ -600,7 +674,7 @@ class AlbatrossClient(RpcClient):
   def clear_plugins(self, affect_exist: bool = False) -> int:
     """
     清除所有插件
-
+    
     Returns:
         int: 清除的插件数量
     """
@@ -609,13 +683,13 @@ class AlbatrossClient(RpcClient):
   def modify_plugin(self, plugin_id: int, plugin_class: str, plugin_params: str, plugin_flags: int) -> byte:
     """
     修改插件配置
-
+    
     Args:
         plugin_id (int): 插件ID
         plugin_class (str): 插件类名
         plugin_params (str): 插件参数
         plugin_flags (int): 插件标志
-
+    
     Returns:
         byte: 修改结果
     """
@@ -624,11 +698,11 @@ class AlbatrossClient(RpcClient):
   def delete_plugin_rule(self, plugin_id: int, app_id: int) -> bool:
     """
     删除插件规则
-
+    
     Args:
         plugin_id (int): 插件ID
         app_id (int): 应用ID
-
+    
     Returns:
         bool: 是否删除成功
     """
@@ -637,11 +711,32 @@ class AlbatrossClient(RpcClient):
   def add_plugin_rule(self, plugin_id: int, app_id: int, process: str | None = None) -> SetResult:
     """
     添加插件规则
+    
+    Args:
+        plugin_id (int): 插件ID
+        app_id (int): 应用ID
+        process (str):包名（精确匹配，仅 uid=1000；根服务按启动包名比对）
+    
+    Returns:
+        SetResult: 设置结果
+    """
+
+  @rpc_api
+  def add_plugin_rule_ex(self, plugin_id: int, app_id: int, process: str | None,
+      filter_pkg: str | None, processes: str | None, types: str | None) -> SetResult:
+    """
+    添加插件规则（带 launch 二级过滤）
+
+    与 add_plugin_rule 相同，额外把进程名/组件类型过滤随规则保存到根服务并下发到
+    system_server agent；旧服务端没有这个 RPC 时调用会报错（不会静默按 uid 全量注入）。
 
     Args:
         plugin_id (int): 插件ID
         app_id (int): 应用ID
-        process (str):进程名（for uid=1000）
+        process (str | None): 包名（精确匹配，仅 uid=1000），语义同 add_plugin_rule
+        filter_pkg (str | None): 过滤项挂靠的包名；None 表示对该 uid 的所有包生效
+        processes (str | None): 逗号分隔的进程规格（main、:remote、glob、! 排除）
+        types (str | None): 逗号分隔的组件类型（activity/service/broadcast/provider/restart/...）
 
     Returns:
         SetResult: 设置结果
@@ -652,7 +747,7 @@ class AlbatrossClient(RpcClient):
       agent_register_func: str, flags: AlbatrossInitFlags, p1: str, p2: int) -> DexLoadResult:
     """
     加载DEX文件到指定进程
-
+    
     Args:
         pid (int): 目标进程ID
         dex_path (str): DEX文件路径
@@ -663,7 +758,7 @@ class AlbatrossClient(RpcClient):
         flags (AlbatrossInitFlags): 初始化标志
         p1 (str): 参数1
         p2 (int): 参数2
-
+    
     Returns:
         DexLoadResult: DEX加载结果
     """
@@ -690,11 +785,11 @@ class AlbatrossClient(RpcClient):
   def detach(self, pid: int, flags: InjectFlag) -> bool:
     """
     从指定进程分离
-
+    
     Args:
         pid (int): 目标进程ID
         flags (InjectFlag): 分离标志
-
+    
     Returns:
         bool: 是否分离成功
     """
@@ -703,12 +798,12 @@ class AlbatrossClient(RpcClient):
   def launch(self, process_name: str, activity_name: str = None, uid: int = 0) -> str:
     """
     启动应用进程
-
+    
     Args:
         process_name (str): 进程名称
         activity_name (str): Activity名称，可选
         uid (int): 用户ID，默认为0
-
+    
     Returns:
         str: 启动结果
     """
@@ -717,12 +812,12 @@ class AlbatrossClient(RpcClient):
   def launch_intercept(self, process_name: str, activity_name: str = None, uid: int = 0) -> str:
     """
     启动应用进程并拦截
-
+    
     Args:
         process_name (str): 进程名称
         activity_name (str): Activity名称，可选
         uid (int): 用户ID，默认为0
-
+    
     Returns:
         str: 启动结果
     """
@@ -733,7 +828,7 @@ class AlbatrossClient(RpcClient):
       address: str | None = None, init_flags: int = 0) -> SetResult:
     """
     设置系统服务器代理
-
+    
     Args:
         dex_path (str): DEX文件路径
         init_class (str): 初始化类名
@@ -741,7 +836,7 @@ class AlbatrossClient(RpcClient):
         load_flags (AlbatrossInitFlags): 加载标志，默认为NONE
         address (str | None): 地址，可选
         init_flags (int): 初始化标志，默认为0
-
+    
     Returns:
         SetResult: 设置结果
     """
@@ -751,14 +846,14 @@ class AlbatrossClient(RpcClient):
       plugin_flags: int) -> DexLoadResult:
     """
     加载系统插件
-
+    
     Args:
         plugin_dex (str): 插件DEX文件路径
         plugin_lib (str | None): 插件库文件路径
         plugin_class (str): 插件类名
         plugin_params (str | None): 插件参数
         plugin_flags (int): 插件标志
-
+    
     Returns:
         DexLoadResult: DEX加载结果
     """
@@ -769,7 +864,7 @@ class AlbatrossClient(RpcClient):
       flags: AlbatrossInitFlags = AlbatrossInitFlags.NONE) -> SetResult:
     """
     设置应用代理
-
+    
     Args:
         app_agent_dex (str): 应用代理DEX文件路径
         agent_lib (str | None): 代理库文件路径
@@ -777,7 +872,7 @@ class AlbatrossClient(RpcClient):
         agent_class (str): 代理类名
         agent_register_func (str): 代理注册函数名，默认为"albatross_load_init"
         flags (AlbatrossInitFlags): 初始化标志，默认为NONE
-
+    
     Returns:
         SetResult: 设置结果
     """
@@ -794,12 +889,12 @@ class AlbatrossClient(RpcClient):
   def launch_process(self, uid: int, pid: int, pkg: str, process: str, process_info: dict) -> void:
     """
     进程启动广播
-
+    
     Args:
         uid (int): 用户ID
         pid (int): 进程ID
         process_info (dict): 进程信息
-
+    
     Returns:
         void: 无返回值
     """
@@ -857,7 +952,7 @@ class AlbatrossClient(RpcClient):
   def patch_selinux(self) -> bool:
     """
     修补SELinux策略
-
+    
     Returns:
         bool: 是否修补成功
     """
@@ -874,7 +969,7 @@ class AlbatrossClient(RpcClient):
       domain shell_data_file         dir                search
       adbd   domain                  unix_stream_socket connectto,read,write  # adb forward 连目标 socket
     （规则立即生效、重启前一直有效；source/target 用已存在的类型或属性名，
-     perms 逗号分隔。背景见 doc/pitfalls/pitfall-inject-fail-no-detach-20261009.md）
+     perms 逗号分隔。）
 
     Args:
         source (str): 源域/属性（如 rild、adbd、domain）
@@ -892,10 +987,10 @@ class AlbatrossClient(RpcClient):
   def is_injected(self, pid: int) -> bool:
     """
     检查指定进程是否已注入
-
+    
     Args:
         pid (int): 进程ID
-
+    
     Returns:
         bool: 是否已注入
     """
@@ -904,11 +999,11 @@ class AlbatrossClient(RpcClient):
   def uid_processes(self, uid: int, only_java: bool) -> list:
     """
     获取指定用户ID的进程列表
-
+    
     Args:
         uid (int): 用户ID
         only_java (bool): 是否只返回Java进程
-
+    
     Returns:
         list: 进程信息列表
     """
@@ -917,11 +1012,11 @@ class AlbatrossClient(RpcClient):
   def unload_plugin_dex(self, pid: int, plugin_id: int) -> DexLoadResult:
     """
     卸载指定进程的插件DEX
-
+    
     Args:
         pid (int): 目标进程ID
         plugin_id (int): 插件ID
-
+    
     Returns:
         DexLoadResult: DEX卸载结果
     """
@@ -972,6 +1067,185 @@ class AlbatrossClient(RpcClient):
   @rpc_api
   def support_extend_kpm(self) -> bool:
     pass
+
+  def class_map_version(self) -> int | None:
+    """根服务的命名空间映射算法版本；老服务端没有该 RPC 时返回 None。
+
+    与本地 `class_map.CLASS_MAP_VERSION` 比对，避免用旧算法解释新载荷。
+    """
+    try:
+      return self.call_dynamic('class_map_version')
+    except Exception:
+      return None
+
+  def map_class_name(self, namespace: str, canonical_name: str, *,
+      local_fallback: bool = True, refresh: bool = False) -> str | None:
+    """把 canonical 框架类名映射到目标命名空间（优先问根服务，失败回退本地）。
+
+    canonical_name 可传点号 FQCN（`qing.albatross.core.Albatross`）、slash 相对
+    路径或 `L...;` 描述符；服务端按 framework 语义映射（包段 + 类简单名）。
+    `local_fallback=False` 时服务端不可用直接抛错（用于必须确认服务端在场的
+    场景）；默认回退到本地 `class_map`，保证 CLI/主机侧仍可用。
+    """
+    try:
+      mapped = self.call_dynamic('class_map_lookup', namespace, canonical_name,
+        refresh=refresh)
+      if mapped:
+        return mapped
+    except Exception:
+      if not local_fallback:
+        raise
+    if not local_fallback:
+      return None
+    from . import class_map
+    if canonical_name.startswith('L'):
+      return class_map.map_descriptor(namespace, canonical_name)
+    if '/' in canonical_name:
+      return class_map.map_relative(namespace, canonical_name)
+    return class_map.map_framework_fqcn(namespace, canonical_name)
+
+  def detect_dex_namespace(self, dex_path: str, kind: str = 'framework', *,
+      local_fallback: bool = True):
+    """探测裸 dex 的框架命名空间；优先根服务（设备端真 dex），失败回退本地。
+
+    kind: 'framework'（agent/system_server）或 'plugin'。返回 namespace 字符串或 None。
+    本地回退只能读**主机文件**：传设备路径时抛 `DexNamespaceError`（要读设备上的
+    dex 必须有根服务，根服务不可用且 `local_fallback=False` 时直接抛原始异常）。
+    """
+    kind_id = 1 if kind == 'plugin' else 0
+    try:
+      ns = self.call_dynamic('dex_namespace_detect', dex_path, kind_id)
+      if ns:
+        return ns
+    except Exception:
+      if not local_fallback:
+        raise
+    if not local_fallback:
+      return None
+    from . import dex_namespace
+    return dex_namespace.detect_namespace(read_host_dex(dex_path), kind)
+
+  def rewrite_dex_namespace(self, dex_path: str, target_namespace: str, *,
+      kind: str = 'plugin', rename_own_classes: bool = True,
+      source_namespace: str | None = None, own_packages=None,
+      entry_class: str | None = None, local_fallback: bool = True):
+    """把设备上的 dex 改写到 target_namespace；返回 (输出路径, 映射后的入口类名)。
+
+    优先根服务：server 读文件、改写、写 `<输入目录>/.albatross_ns/<ns>/` 并返回
+    （输入若已是产物路径，server 侧的共享根截断保证缓存目录不再嵌套）。
+    失败回退本地 `dex_namespace.rewrite_dex`（同样写共享根下的该缓存目录，缓存根
+    算法见 `namespace_cache_dir`），保证 CLI/主机侧与设备端行为一致。本地回退只
+    能读**主机文件**：设备路径抛 `DexNamespaceError`。entry_class 为空时第二项为空串。
+    """
+    kind_id = 1 if kind == 'plugin' else 0
+    flags = 1 if rename_own_classes else 0
+    own = ','.join(own_packages or ())
+    from .common import Configuration
+    native_plan = Configuration.native_methods
+    # 有 P4 元数据时统一走 host 改写：新 server（C++ 重写器已支持 P4）也能做，但
+    # 旧 server 会**静默**返回未改方法名的 dex（运行期 UnsatisfiedLinkError），而
+    # 客户端目前没有能力探测；host 路径不存在时报错也比静默错配安全。
+    if native_plan:
+      local_fallback = True
+    else:
+      try:
+        result = self.call_dynamic(
+          'dex_namespace_rewrite', dex_path, target_namespace, kind_id, flags,
+          source_namespace or '', own, entry_class or '')
+        if result:
+          out_path, _, mapped_entry = result.partition('\n')
+          return out_path, mapped_entry
+      except Exception:
+        if not local_fallback:
+          raise
+    if not local_fallback:
+      return None, None
+    from pathlib import Path
+    from . import class_map, dex_namespace
+    path = Path(dex_path)
+    data = read_host_dex(dex_path)
+    source = source_namespace or dex_namespace.detect_namespace(data, kind)
+    if not source:
+      raise dex_namespace.DexNamespaceError(
+        f'cannot detect namespace of {dex_path} (kind={kind})')
+    out = dex_namespace.rewrite_dex(
+      data, target_namespace, source_namespace=source, kind=kind,
+      rename_own_classes=rename_own_classes, own_packages=tuple(own_packages or ()),
+      native_plan=native_plan)
+    if source == target_namespace and not native_plan:
+      out = data
+    cache = namespace_cache_dir(path, target_namespace)
+    cache.mkdir(parents=True, exist_ok=True)
+    out_path = cache / path.name
+    out_path.write_bytes(out)
+    mapped_entry = ''
+    if entry_class:
+      mapped_entry = dex_namespace.rewrite_class_name(
+        entry_class, source, target_namespace,
+        rename_own_classes=rename_own_classes, own_packages=tuple(own_packages or ()))
+    return str(out_path), mapped_entry
+
+  def prepare_core_namespace(self, namespace: str, agent_dex: str, system_server_dex: str,
+      *, local_fallback: bool = True):
+    """在设备上把 canonical agent/system_server dex 改写到 namespace。
+
+    返回 dict：agent_dex / system_server_dex / albatross_class / agent_class /
+    system_init_class。server 不可用时本地执行同一套 `dex_namespace` + `class_map`
+    （缓存目录同样锚在共享根，见 `namespace_cache_dir`）；本地回退只能读**主机
+    文件**，设备路径抛 `DexNamespaceError`。
+    """
+    from .common import Configuration
+    native_plan = Configuration.native_methods
+    # P4 载荷统一走 host 改写：旧 server 不认方法名重写（静默返回 canonical 方法名），
+    # 新 server 已支持但没有能力探测；因此这里需要主机可读的 dex 路径。
+    if native_plan:
+      local_fallback = True
+    else:
+      try:
+        result = self.call_dynamic('prepare_core', namespace, agent_dex,
+          system_server_dex)
+        if result:
+          lines = result.split('\n')
+          if len(lines) == 5:
+            return {
+              'agent_dex': lines[0],
+              'system_server_dex': lines[1],
+              'albatross_class': lines[2],
+              'agent_class': lines[3],
+              'system_init_class': lines[4],
+            }
+      except Exception:
+        if not local_fallback:
+          raise
+    if not local_fallback:
+      return None
+    from pathlib import Path
+    from . import class_map, dex_namespace
+    out = {}
+    for key, path, kind in (('agent_dex', agent_dex, 'framework'),
+                            ('system_server_dex', system_server_dex, 'framework')):
+      p = Path(path)
+      data = read_host_dex(path)
+      source = dex_namespace.detect_namespace(data, kind)
+      if not source:
+        raise dex_namespace.DexNamespaceError(f'cannot detect namespace of {path}')
+      rewritten = dex_namespace.rewrite_dex(
+        data, namespace, source_namespace=source, kind=kind,
+        native_plan=native_plan)
+      if source == namespace and not native_plan:
+        rewritten = data
+      cache = namespace_cache_dir(p, namespace)
+      cache.mkdir(parents=True, exist_ok=True)
+      dst = cache / p.name
+      dst.write_bytes(rewritten)
+      out[key] = str(dst)
+    out['albatross_class'] = class_map.map_framework_fqcn(
+      namespace, 'qing.albatross.core.Albatross')
+    out['agent_class'] = class_map.map_framework_fqcn(
+      namespace, 'qing.albatross.app.agent.AppInjectAgent')
+    out['system_init_class'] = class_map.map_framework_fqcn(
+      namespace, 'qing.albatross.android.system_server.SystemServerInjectAgent')
+    return out
 
   @rpc_api
   def rwbp_watch_add(self, tid: int, addr: long, size: u32, watch_type: u32 = 3) -> int:
@@ -1026,6 +1300,30 @@ class AlbatrossClient(RpcClient):
   @rpc_api
   def set_inject_flags(self, inject_flags: InjectFlag, temp_path: str) -> bool:
     pass
+
+  @rpc_api
+  def cmodule_compile_check(self, source: str, options: str | None = None) -> CModuleCompileResult:
+    """
+    CModule 编译自检（预检通道）：在根服务里 fork 子进程拿 tcc 真编译（compile +
+    relocate），**不注入任何目标进程**也能查"这份源码编不编得过"——不影响运行中的
+    app。不跑 alb_module_init、不入编译缓存；返回的 handle 只当布尔用
+    （handle>0 = 通过；模块随子进程消亡，不能 cmodule_call / cmodule_free）。
+    编译失败时 error 是带行号的完整 tcc 文本（末尾附 [hint]）；编译器被病态输入
+    打崩 / 超时时 error 说明原因（只死子进程，根服务不受影响）。
+    语义差异（相对目标进程内编译）：符号面 = 内置两张表（albatross_symbols /
+    libc_symbols），nolibc 构建无 dlsym 兜底 -> 只靠 dlsym 才能解析的符号在这里判
+    "未定义"（宁严勿松）；注入符号表（symbols 参数）不参与；32 位目标脚本在 64 位
+    根服务上指针宽度不同，请配合主机侧 `albatross cmodule lint --arch` 或目标进程
+    内 cmodule_compile 验证。需要设备上的根服务 >= 本客户端版本（老服务端不认识
+    该命令会报 NO_HANDLE，先升级部署 resource/）。
+
+    Args:
+        source (str): C 源码
+        options (str): 附加 tcc 选项，可为 None
+
+    Returns:
+        CModuleCompileResult: handle 为 0 表示编译失败（原因在 error）
+    """
 
   @staticmethod
   def parse_uid_processes(data, result):

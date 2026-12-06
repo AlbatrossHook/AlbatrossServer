@@ -340,8 +340,11 @@ class SocketMonitor(threading.Thread):
   _wake_event: threading.Event
 
   def __init__(self):
-    super().__init__()
-    self.name = 'socket monitor'
+    # 必须 daemon：解释器退出时 threading._shutdown() 会先 join 所有非 daemon
+    # 线程，之后才执行 atexit 回调——非 daemon 的 monitor 会把进程永久挂住，
+    # 连 albatross/__init__.py 注册的 destroy() 都轮不到执行。monitor 只是
+    # 已注册 socket 的辅助轮询器，不应决定进程寿命。
+    super().__init__(name='socket monitor', daemon=True)
     if use_epoll:
       self.poll = select.epoll()
       self._wake_reader, self._wake_writer = socket.socketpair()
@@ -424,7 +427,9 @@ class SocketMonitor(threading.Thread):
         sockets.append(value[0])
     for fileno in filenos:
       self.unregister_socket(fileno)
-    if self.is_alive():
+    # destroy() 可能被广播回调触发，此时本函数就跑在 monitor 线程上，join 自己
+    # 会抛 RuntimeError；线程会因 running=False 自然退出，不必 join。
+    if self.is_alive() and threading.current_thread() is not self:
       self.join(timeout=5)
       if self.is_alive():
         logger.warning("Warning: SocketMonitor thread did not terminate properly")
@@ -511,21 +516,36 @@ class SocketMonitor(threading.Thread):
 
 
 global_socket_monitor: SocketMonitor | None = None
+_monitor_lock = threading.Lock()
 
 
-def get_monitor() -> SocketMonitor:
+def get_monitor(create=True) -> SocketMonitor | None:
+  """取全局 monitor；create=False 时只观察不新建。
+
+  关闭/回调路径必须用 create=False：destroy()/close_monitor() 之后再有
+  client.close() 落进来，不应把刚停掉的 monitor 又拉起来（会让"已销毁"的
+  库重新持有一个线程/两个 socket）。
+  """
   global global_socket_monitor
-  if global_socket_monitor is None:
-    global_socket_monitor = SocketMonitor()
-    global_socket_monitor.start()
-  return global_socket_monitor
+  if global_socket_monitor is not None:
+    return global_socket_monitor
+  if not create:
+    return None
+  with _monitor_lock:
+    if global_socket_monitor is None:
+      monitor = SocketMonitor()
+      monitor.start()
+      global_socket_monitor = monitor
+    return global_socket_monitor
 
 
 def close_monitor():
   global global_socket_monitor
-  if global_socket_monitor is not None:
-    global_socket_monitor.stop()
+  with _monitor_lock:
+    monitor = global_socket_monitor
     global_socket_monitor = None
+  if monitor is not None:
+    monitor.stop()
 
 
 class RpcClient(metaclass=RpcMeta):
@@ -650,14 +670,78 @@ class RpcClient(metaclass=RpcMeta):
     except:
       return False
 
+  def _get_own_attr(self, name):
+    # 显式查实例/类字典但不触发 __getattr__：否则查 'call_x' 会递归回本函数，
+    # 且连接已关闭时会抛 RpcCloseException（getattr(..., None) 的默认值吞不掉）。
+    try:
+      return object.__getattribute__(self, name)
+    except AttributeError:
+      return None
+
+  def _build_dynamic_method(self, name, signature=None):
+    """按服务端下发的签名构造一个 AlbRpcMethod（不缓存）。"""
+    rpc_id = (self.allow_apis or {}).get(name)
+    if rpc_id is None:
+      raise RpcCallException(f'{type(self).__name__} has no rpc api: {name}')
+    if signature is None:
+      signature = (self.allow_signs or {}).get(name)
+    handler, parser = create_dynamic_call_functions(name, signature)
+    return AlbRpcMethod(self, name, rpc_id, handler, parser)
+
+  def _remember_dynamic_binding(self, name, signature):
+    bindings = self.__dict__.get('_dynamic_api_signatures')
+    if bindings is None:
+      bindings = {}
+      self._dynamic_api_signatures = bindings
+    bindings[name] = signature
+
+  def _drop_stale_dynamic_apis(self):
+    """方法表刷新后丢掉签名变化/已消失的动态绑定，避免继续用旧签名编码。"""
+    bindings = self.__dict__.get('_dynamic_api_signatures')
+    if not bindings:
+      return
+    allow_apis = self.allow_apis or {}
+    allow_signs = self.allow_signs or {}
+    for name, signature in list(bindings.items()):
+      if name not in allow_apis or allow_signs.get(name) != signature:
+        self.__dict__.pop(name, None)
+        bindings.pop(name, None)
+
+  def call_dynamic(self, name, *args, signature=None, timeout=None, silence=False,
+      raw=False, refresh=False, hint=None):
+    """调用服务端已注册、但客户端没有 @rpc_api 声明的方法。
+
+    参数按服务端 MSG_APIS v2 下发的 "ret+args" 签名逐字符编码，返回值按签名
+    首字符解码，不需要在 python 侧写声明子类。适合运行时注册的方法（CModule
+    脚本里的 AlbatrossRegisterRpcServer）以及服务端有而客户端没跟上的方法。
+    方法在连接后才注册时，先 flush_api()（或传 refresh=True）让方法表可见。
+
+    void 返回（'V'）与声明式 void 一致：只发包、不等响应，返回 None。参数仅
+    支持位置参数，个数/类型必须与签名一致，否则在发包前抛 RpcCallException。
+    """
+    if refresh:
+      self.flush_api()
+    rpc_method = self._build_dynamic_method(name, signature)
+    return rpc_method(*args, hint=hint, timeout=timeout, silence=silence, raw=raw)
+
   def __getattr__(self, method):
     # allow_apis/broadcast_tables 未连接时是类级 None，按空表处理，避免 TypeError 吞掉真实错误
     allow_apis = self.allow_apis or {}
     if method in allow_apis:
-      handle_method = getattr(self, 'call_' + method, None)
+      handle_method = self._get_own_attr('call_' + method)
       if handle_method is None:
-        raise AttributeError(f'{type(self).__name__} has no declared api: {method}')
-      parse_method = getattr(self, 'parse_' + method, None)
+        # 服务端下发了签名、客户端没有声明：按签名动态编码/解码（自动绑定）。
+        # 无签名/未知类型时 _build_dynamic_method 抛 RpcCallException，
+        # 属性访问语义上转成 AttributeError（别让 hasattr 之类的探测炸掉）。
+        signature = (self.allow_signs or {}).get(method)
+        try:
+          rpc_method = self._build_dynamic_method(method, signature)
+        except RpcCallException as e:
+          raise AttributeError(str(e)) from e
+        setattr(self, method, rpc_method)
+        self._remember_dynamic_binding(method, signature)
+        return rpc_method
+      parse_method = self._get_own_attr('parse_' + method)
       rpc_method = AlbRpcMethod(self, method, allow_apis[method], handle_method, parse_method)
       setattr(self, method, rpc_method)
       return rpc_method
@@ -689,7 +773,6 @@ class RpcClient(metaclass=RpcMeta):
       readers = None
     if readers is None:
       readers = [read_string]
-
     def __wrapper(client, sock_data, sock):
       if not sock_data:
         return []
@@ -702,7 +785,6 @@ class RpcClient(metaclass=RpcMeta):
         arg, idx = parser(sock_data, idx)
         args.append(arg)
       return args
-
     return __wrapper
 
   def _ensure_broadcast_parser(self, name):
@@ -722,10 +804,8 @@ class RpcClient(metaclass=RpcMeta):
     # create_receive_function 的首参是 client（类里静态生成的 receive_* 靠方法绑定传入），
     # 这里合成的要自己绑住实例，与订阅循环的 parser(data, sock) 调用约定对齐
     raw_parser = self._make_receive(name, (self.broadcast_types or {}).get(name))
-
     def bound_parser(sock_data, sock, _self=self, _raw=raw_parser):
       return _raw(_self, sock_data, sock)
-
     setattr(self, key, bound_parser)
     return bound_parser
 
@@ -754,10 +834,8 @@ class RpcClient(metaclass=RpcMeta):
         handler = handler.__get__(self, type(self))
     if handler is not None:
       return handler
-
     def auto_handler(*args):
       self.log(f'{self.name} broadcast {name} (auto-discovered, no handler): {args}')
-
     # 标记为自动兜底：带回包的广播按 BROADCAST_RESULT_NO_HANDLER 回给服务端，
     # 让带返回值的广播（broadcastWithResult）跳过本订阅者而不是乱解析回包
     auto_handler._auto_broadcast = True
@@ -819,7 +897,9 @@ class RpcClient(metaclass=RpcMeta):
     if sock:
       try:
         self.sock = None
-        get_monitor().unregister_socket(sock.fileno())
+        monitor = get_monitor(create=False)
+        if monitor is not None:
+          monitor.unregister_socket(sock.fileno())
       finally:
         sock.close()
       callbacks = self.on_close_callbacks
@@ -890,6 +970,8 @@ class RpcClient(metaclass=RpcMeta):
     self.broadcast_types = broadcast_types
     self.broadcast_ret_signs = broadcast_ret_signs
     self.allow_signs = allow_signs
+    # 动态注册的方法可能被覆盖/移除：刷新后旧绑定（缓存属性）按新签名重建
+    self._drop_stale_dynamic_apis()
     # 为未声明的广播提前合成解析器与回包打包器（漏声明不再炸订阅循环，
     # 带返回值的广播也不会把 'send empty' 字面量当返回值回给服务端）
     for name in broadcast_tables:
@@ -942,7 +1024,7 @@ class RpcClient(metaclass=RpcMeta):
   def subscribe(self, params: str = None, flags: int = 0):
     """
     订阅RPC服务，用于接收广播消息
-
+    
     Returns:
         订阅结果
     """
@@ -984,7 +1066,9 @@ class RpcClient(metaclass=RpcMeta):
         return
       self.on_close(is_close, sock)
       if not is_close:
-        get_monitor().unregister_socket(sock.fileno())
+        monitor = get_monitor(create=False)
+        if monitor is not None:
+          monitor.unregister_socket(sock.fileno())
       return
     self.__subscribe_loop()
 
@@ -1068,6 +1152,11 @@ class RpcClient(metaclass=RpcMeta):
     subscriber = None
     try:
       subscriber = self.__class__(self.port, self.host, self.name + ':subscribe', self.default_timeout)
+      # Inherit the owner's logging/quiet state before subscribe(): the
+      # handshake itself logs, and a JSON console must keep stdout clean.
+      subscriber.quiet = self.quiet
+      subscriber.log = self.log
+      subscriber.rpc_log = self.rpc_log
       subscriber.subscribe(params, flags)
       self.subscriber = subscriber
       subscriber.add_close_listener(self._subscriber_close, 'subscriber_watch')
@@ -1094,7 +1183,7 @@ class RpcClient(metaclass=RpcMeta):
   def get_tid(self) -> int:
     """
     获取当前线程ID
-
+    
     Returns:
         int: 线程ID
     """
@@ -1107,7 +1196,7 @@ class RpcClient(metaclass=RpcMeta):
   def ping(self) -> str:
     """
     测试RPC连接是否正常
-
+    
     Returns:
         str: ping响应消息
     """
@@ -1116,7 +1205,7 @@ class RpcClient(metaclass=RpcMeta):
   def stop(self) -> void:
     """
     停止RPC服务
-
+    
     Returns:
         void: 无返回值
     """

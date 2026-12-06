@@ -16,7 +16,55 @@ class AlbatrossException(Exception):
   pass
 
 
+class ResourceNotFound(AlbatrossException):
+  """The Android payload (jniLibs/agent) could not be located.
+
+  Raised lazily when the payload is first needed, so importing the package
+  never depends on a downloaded release resource bundle.
+  """
+
+
+class PluginBuildError(AlbatrossException):
+  """Compiling a Java plugin to a dex failed (bad source, missing toolchain,
+  missing AlbatrossPlugin support class, javac/d8 error, ...)."""
+
+
+class PluginInjectionError(AlbatrossException):
+  """The plugin dex could not be injected into the target app (bad plugin
+  file/class, no root, no running process, ...)."""
+
+
+class PluginStoreError(AlbatrossException):
+  """A plugin is missing from (or inconsistent in) the local plugin store."""
+
+  def __init__(self, message, code='plugin_store_error'):
+    super().__init__(message)
+    self.code = code
+
+
+class PluginRepoError(AlbatrossException):
+  """A plugin repository could not be fetched, parsed or verified."""
+
+  def __init__(self, message, code='plugin_repo_error'):
+    super().__init__(message)
+    self.code = code
+
+
+class SystemServerAgentIncomplete(AlbatrossException):
+  """system_server 里的 agent 只完成了 native 半边：unix 端点活着，但 Java 侧 RPC 表没注册。
+
+  `SystemServerInjectAgent.loadLibrary` 先 `createServer()`（native 侧置上
+  `server->userData`）再 `init()`；init 返回 false / registerApi 抛异常后，进程里
+  就永久留下"端点能连、RPC 表只有 native/基础方法（没有 init/get_version）"的
+  状态，之后每次 `load_dex` 都被 refuse-re-init 拒绝。除了重启 system_server
+  没有恢复路径（该错误态下进程只能重启）。
+  """
+  code = 'system_server_agent_incomplete'
+
+
 class DeviceOffline(AlbatrossException):
+  code = 'device_offline'
+
   def __init__(self, device):
     self.device = device
 
@@ -27,22 +75,35 @@ class DeviceOffline(AlbatrossException):
 
 
 class DeviceNoFindErr(AlbatrossException):
+  code = 'usage'
+
   def __init__(self, device_id):
     self.device_id = device_id
 
   def __repr__(self):
-    return f'device {self.device_id} not find'
+    return (f'device {self.device_id} not found; check `adb devices -l` '
+            'or pass an existing serial')
 
   __str__ = __repr__
 
 
 class NoDeviceFound(AlbatrossException):
-  pass
+  code = 'usage'
+
+  def __init__(self, message=None):
+    super().__init__(message or 'no online device found; connect a device (check `adb devices -l`) '
+                                'or pass --device <serial>')
 
 
 class DeviceNotRoot(AlbatrossException):
   def __init__(self, device):
     self.device = device
+
+  def __repr__(self):
+    return (f'device {self.device} is not rooted; root (su -c id = uid=0) is required '
+            'to inject the app_agent')
+
+  __str__ = __repr__
 
 
 class DeviceReboot(AlbatrossException):

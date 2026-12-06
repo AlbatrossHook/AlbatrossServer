@@ -32,8 +32,13 @@ class Plugin(object):
       plugin_flags: int = 0):
     file_path_abs = os.path.abspath(plugin_dex)
     plugin_tables = cls.plugin_tables
-    if file_path_abs in plugin_tables:
-      plugin = plugin_tables[file_path_abs]
+    # 一个 dex 可以承载多个插件 entry（同一个 plugin_dex + 不同 plugin_class），
+    # 所以缓存键必须是 (dex, class)，不能只用 dex 路径——否则第二个插件会命中
+    # 第一个 Plugin 对象并把它的 class/lib/params 覆盖掉。
+    cache_key = (file_path_abs, plugin_class)
+    if cache_key in plugin_tables:
+      plugin = plugin_tables[cache_key]
+      plugin.plugin_dex = plugin_dex
       plugin.plugin_class = plugin_class
       plugin.plugin_lib = plugin_lib
       plugin.plugin_params = plugin_params
@@ -44,7 +49,7 @@ class Plugin(object):
       else:
         plugin_id = cls.nil_plugin_id
       plugin = Plugin(plugin_id, plugin_dex, plugin_class, plugin_lib, plugin_params, plugin_flags)
-      plugin_tables[file_path_abs] = plugin
+      plugin_tables[cache_key] = plugin
     return plugin
 
   def __init__(self, plugin_id, plugin_dex: str, plugin_class: str, plugin_lib: str | None, plugin_params: str,

@@ -294,6 +294,10 @@ def put_int(i: int):
   return struct.pack('<i', i)
 
 
+def put_short(i: int):
+  return struct.pack('<h', i)
+
+
 def put_bool(b: bool):
   if b:
     return b'\1'
@@ -531,6 +535,149 @@ for _t, _sym in type_symbol_maps.items():
   _packager = return_convert_mappings.get(_t)
   if _packager is not None and _sym not in broadcast_result_packagers:
     broadcast_result_packagers[_sym] = _packager
+
+
+# ---------------------------------------------------------------------------
+# 动态 RPC：服务端在 MSG_APIS v2 里下发 "ret+args" 签名（ArgType 字符）后，
+# 客户端无需预先写 @rpc_api 声明即可按签名编码参数、解码返回值。用于
+# **运行时注册** 的方法（CModule 脚本里 AlbatrossRegisterRpcServer 注册的
+# 方法，或服务端有而客户端还没声明的方法）。
+#
+# void 返回（'V'）按 parser=void 处理：与声明式 void 方法完全一致，只发包、
+# 不等响应帧，调用返回 None（服务端对 void 不回帧；旧服务端多回的空响应由
+# `while idx < method_id` 当孤儿帧丢弃）。
+# ---------------------------------------------------------------------------
+
+def parse_char(data, result):
+  return chr(result & 0xff)
+
+
+def parse_dynamic_int(data, result):
+  return read_int(data, 0)[0]
+
+
+def parse_dynamic_short(data, result):
+  return read_short(data, 0)[0]
+
+
+def parse_dynamic_long(data, result):
+  return read_long(data, 0)[0]
+
+
+def parse_dynamic_float(data, result):
+  return read_float(data, 0)[0]
+
+
+def parse_dynamic_double(data, result):
+  return read_double(data, 0)[0]
+
+
+def parse_dynamic_json(data, result):
+  if not data:
+    return None
+  s, _ = read_string(data, 0)
+  if not s:
+    return None
+  try:
+    return json.loads(s)
+  except Exception as e:
+    logger.error('decode json fail %s %s', s, e)
+    return s
+
+
+def parse_dynamic_bytes(data, result):
+  return read_bytes(data, 0)[0]
+
+
+def put_bytes_arg(value):
+  if isinstance(value, (bytearray, memoryview)):
+    value = bytes(value)
+  return put_bytes(value)
+
+
+# ArgType 字符（见 include/albatross.h 的 ARG_*）→ 参数打包器 / 返回值解析器。
+# 与 arg_convert_tables / return_type_mappings 不同，这两张表按 **wire 符号**
+# 索引，且覆盖动态 handler 能注册的全部类型；'p'（ARG_PTR）不在
+# registerDynamicHandler 的合法类型里，不支持。
+dynamic_arg_packers = {
+  'I': put_int,
+  'Z': put_bool,
+  's': put_string,
+  'B': put_byte,
+  'J': put_long,
+  'S': put_short,
+  'F': put_float,
+  'D': put_double,
+  'C': put_byte,
+  'b': put_bytes_arg,
+  'j': put_dict,
+}
+
+dynamic_result_parsers = {
+  'Z': parse_bool,
+  'B': parse_byte,
+  'C': parse_char,
+  'I': parse_dynamic_int,
+  'S': parse_dynamic_short,
+  'J': parse_dynamic_long,
+  'F': parse_dynamic_float,
+  'D': parse_dynamic_double,
+  's': parse_str,
+  'j': parse_dynamic_json,
+  'b': parse_dynamic_bytes,
+}
+
+
+def create_dynamic_call_functions(name, signature):
+  """按服务端下发的 "ret+args" 签名生成 (handler, parser)。
+
+  handler(*args) 把位置参数按签名逐字符编码成 wire payload；parser(data, result)
+  按返回类型解码。签名缺失、含未知符号或参数个数不符时抛 RpcCallException
+  （在发包前失败，不会把错 shape 的 payload 发出去）。
+
+  void 返回（'V'）的 parser 是 `void`：与声明式 void 一致，调用方只发包、不
+  接收响应（旧服务端多回的空响应按孤儿帧丢弃）。约束：只支持位置参数（签名
+  不带参数名）。
+  """
+  if not signature:
+    raise RpcCallException(
+      f'dynamic rpc {name}: server did not report a signature (MSG_APIS v2); '
+      f'declare it with @rpc_api or pass signature="ret+args"')
+  ret_symbol = signature[0]
+  if ret_symbol == 'V':
+    result_parser = void
+  else:
+    result_parser = dynamic_result_parsers.get(ret_symbol)
+    if result_parser is None:
+      raise RpcCallException(
+        f'dynamic rpc {name}: unsupported return type {ret_symbol!r} in signature {signature!r}')
+  packers = []
+  for idx, symbol in enumerate(signature[1:]):
+    packer = dynamic_arg_packers.get(symbol)
+    if packer is None:
+      raise RpcCallException(
+        f'dynamic rpc {name}: unsupported argument type {symbol!r} '
+        f'(arg {idx + 1}) in signature {signature!r}')
+    packers.append(packer)
+  arg_count = len(packers)
+
+  def handler(*args, **kwargs):
+    if kwargs:
+      raise RpcCallException(
+        f'dynamic rpc {name}: only positional arguments are supported '
+        f'(signature {signature!r}), got {sorted(kwargs)}')
+    if len(args) != arg_count:
+      raise RpcCallException(
+        f'dynamic rpc {name}: expects {arg_count} positional argument(s) for '
+        f'signature {signature!r}, got {len(args)}')
+    try:
+      return b''.join(packer(arg) for packer, arg in zip(packers, args))
+    except (TypeError, ValueError, AttributeError, AssertionError, struct.error) as e:
+      raise RpcCallException(
+        f'dynamic rpc {name}: cannot encode arguments for signature '
+        f'{signature!r}: {e}') from e
+
+  return handler, result_parser
 
 
 class api_getter(object):

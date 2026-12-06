@@ -20,6 +20,10 @@ lib_name = "libalbatross_base.so"
 #app_agent_file=
 
 # Java class/entry points used to load the agents (usually leave unset).
+# Randomize the Java package prefix for a release build. When set, the three
+# class-name defaults below are derived through the package/class mapping
+# (canonical namespace `qing.albatross` is the identity mapping).
+#namespace=
 #albatross_class_name=
 #albatross_agent_class=
 #albatross_register_func=

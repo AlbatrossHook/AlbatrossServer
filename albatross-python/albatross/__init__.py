@@ -19,8 +19,11 @@ import threading
 import traceback
 from typing import Optional
 from . import device
+from .build_info import get_build_info
+from .plugin_source import PluginSource, prepare_plugin
 
-__version__ = "4.0.0"
+__version__ = "4.9.0"
+__build_info__ = get_build_info()
 
 _destroy_lock = threading.RLock()
 _destroying = False

@@ -54,12 +54,24 @@ class AppClient(BaseClient):
     """
 
   @rpc_api
-  def unshell(self) -> bool:
-    pass
+  def get_class_loader_census(self) -> str:
+    """
+    进程内 ClassLoader 普查（反检测回归判据）。
+
+    每行 ``tag|class|identityHash|toString``（tag ∈ loader/agent/app）。零 ClassLoader
+    装载要求：没有 InMemoryDexClassLoader、没有 agent/插件 dex 的设备路径，且 agent 与
+    app 行的 identityHash **不同**（agent 定义在既有 system CL）。
+    """
 
   @rpc_api
-  def finish_unshell(self) -> bool:
-    pass
+  def get_app_visible_uncaught_handler(self) -> str:
+    """
+    app 视角的默认未捕获异常处理器类名（反检测回归判据）。
+
+    与 app 自己调 ``Thread.getDefaultUncaughtExceptionHandler()`` 同口径：开
+    ``FLAG_ANTI_DETECTION`` 时 ThreadHook 的 get 钩子返回影子值，**不能**出现框架自己的
+    ``AppInjectAgent$CrashHandler``（那是注入证据）。
+    """
 
   @rpc_api(arm=True)
   def trace_call(self, only_main_thread: bool) -> bool:

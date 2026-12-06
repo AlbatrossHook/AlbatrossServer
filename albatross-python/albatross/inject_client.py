@@ -276,6 +276,15 @@ class BaseClient(RpcClient):
     return self.register_native_handler(name, False, lib, symbol, api_info.args, api_info.ret.encode())
 
   @rpc_api
+  def get_agent_namespace(self) -> str:
+    """本进程加载的框架 core 类 descriptor（slash 形式，如 `zz1/qq2/core/Albatross`）。
+
+    agent 是进程级单例、命名空间一旦加载就固定，插件必须与它一致。返回 canonical
+    默认值 = agent 未初始化（或本来就是 canonical）；老 agent 没有这个 handler
+    （回 NO_HANDLE，调用方按"未知"处理）。
+    """
+
+  @rpc_api
   def shell(self, command: str) -> ShellExecResult:
     pass
 
