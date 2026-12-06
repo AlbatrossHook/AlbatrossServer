@@ -155,4 +155,25 @@ public interface AppApi {
 
   void watchLibraryLoad(boolean on);
 
+  /**
+   * 进程内 ClassLoader 普查（反检测回归判据）：每行
+   * {@code tag|class|identityHash|toString}。
+   *
+   * <p>零 ClassLoader 装载（Route A）要求：注入 + 载入插件后清单里没有
+   * {@code InMemoryDexClassLoader}、没有 agent/插件 dex 的设备路径，且
+   * {@code agent} 行与 {@code app} 行 identityHash **不同**（agent 定义在既有
+   * system CL，不进 app loader 自己的 ClassTable）。
+   */
+  String getClassLoaderCensus();
+
+  /**
+   * app 视角的默认未捕获异常处理器类名（反检测回归判据）：即 app 调
+   * {@code Thread.getDefaultUncaughtExceptionHandler()} 拿到的对象类名。
+   *
+   * <p>开 {@code FLAG_ANTI_DETECTION} 时本方法（调用方不是 ThreadGroup）读到的是
+   * ThreadHook 的影子值，**不能**出现框架自己的 {@code AppInjectAgent$CrashHandler}——
+   * 那是注入证据。
+   */
+  String getAppVisibleUncaughtHandler();
+
 }

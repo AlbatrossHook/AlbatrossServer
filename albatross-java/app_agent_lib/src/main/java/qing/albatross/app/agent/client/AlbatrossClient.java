@@ -58,6 +58,10 @@ public class AlbatrossClient extends UnixRpcClientInstance implements AlbatrossS
   public native byte addPluginRule(int pluginId, int appId, String process);
 
   @Override
+  public native byte addPluginRuleEx(int pluginId, int appId, String process, String filterPkg,
+      String processes, String types);
+
+  @Override
   public native void setAppInfo(int uid, String info);
 
   @Override
@@ -83,10 +87,10 @@ public class AlbatrossClient extends UnixRpcClientInstance implements AlbatrossS
   public native byte setSystemServerAgent(String agentDex, String agentClass, String serverName, int albatrossInitFlags, String serverAddress, int initFlags);
 
   @Override
-  public native boolean removePlugin(int uid, String pluginDex);
+  native public boolean patchSelinux();
 
   @Override
-  native public boolean patchSelinux();
+  public native int addSelinuxRule(String source, String target, String klass, String perms);
 
   @Override
   native public boolean supportExtendKpm();

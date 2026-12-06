@@ -83,10 +83,11 @@ public class StackManager {
   public static String getExceptionDesc(Throwable e) {
     StringBuilder omitInfo = new StringBuilder("cause:" + e.toString() + "\nstack:");
     StringBuilder builder = new StringBuilder();
+    String frameworkPrefix = Albatross.frameworkPrefix();
     StackTraceElement[] stackTraces = e.getStackTrace();
     for (StackTraceElement stackTraceElement : stackTraces) {
       String stack = stackTraceElement.toString();
-      if (stack.startsWith("qing.albatross.")) {
+      if (!frameworkPrefix.isEmpty() && stack.startsWith(frameworkPrefix)) {
         omitInfo.append(stack).append("\n");
       } else {
         builder.append(stack);

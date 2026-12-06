@@ -19,6 +19,13 @@ public interface InjectApi {
 
   void setToStringConfig(int maxLength, boolean showBytes);
 
+  /**
+   * 已装载 dex 的 location 对账表（反 {@code Anonymous-DexFile@} 枚举指纹的验收判据）。
+   * 每行 {@code role|path|location|dexcache_ok|status}；改名成功时 location 是新名字，
+   * {@code debug.albatross.dexloc=0} 时是原始 Anonymous-DexFile@ 串。
+   */
+  String getDexLocations();
+
   String getClassFields(String clsName, boolean application);
 
   String getClassMethods(String clsName, boolean application);

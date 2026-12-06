@@ -30,21 +30,14 @@ android {
     }
 }
 
+// All plugin compileOnly dependencies (annotation/core/server/ocean + agent libs)
+// are merged into one jar by the root "albatrossJar" task.
+val albatrossJar = rootProject.file("../resource/jar/albatross.jar")
+
 dependencies {
+    compileOnly(files(albatrossJar))
+}
 
-    val useSourceModules = gradle.extra.has("albatrossSourceAvailable") &&
-            gradle.extra["albatrossSourceAvailable"] as? Boolean == true
-
-    if (useSourceModules) {
-        compileOnly(project(":annotation"))
-        compileOnly(project(":core"))
-        compileOnly(project(":server"))
-    } else {
-        compileOnly("qing.albatross:annotation-release:1.0@aar")
-        compileOnly("qing.albatross:core-release:1.0@aar")
-        compileOnly("qing.albatross:server-release:1.0@aar")
-        logger.lifecycle("[$name] Using Albatross libraries as AAR files.")
-    }
-    compileOnly(project(":app_agent_lib"))
-    compileOnly(project(":agent_lib_common"))
+tasks.matching { it.name == "preBuild" }.configureEach {
+    dependsOn(rootProject.tasks.named("albatrossJar"))
 }

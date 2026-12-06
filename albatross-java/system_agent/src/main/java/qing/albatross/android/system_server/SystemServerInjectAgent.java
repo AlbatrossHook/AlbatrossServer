@@ -35,6 +35,9 @@ import android.os.Build;
 import android.os.IInterface;
 import android.os.UserHandle;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -44,6 +47,7 @@ import qing.albatross.agent.AlbatrossPlugin;
 import qing.albatross.agent.DynamicPluginManager;
 import qing.albatross.agent.InjectAgentBase;
 import qing.albatross.agent.PluginMessage;
+import qing.albatross.android.system_server.hook.SettingsProviderH;
 import qing.albatross.annotation.MethodBackup;
 import qing.albatross.annotation.StaticMethodBackup;
 import qing.albatross.annotation.TargetClass;
@@ -57,7 +61,46 @@ import qing.albatross.server.UnixRpcServer;
 
 public class SystemServerInjectAgent extends InjectAgentBase implements SystemServerApi {
 
-  public static final int AGENT_VERSION = 2;
+  /**
+   * system_server agent behavior generation: the CLI/Python client compares it with the
+   * version of the agent that is already running inside system_server, and only restarts
+   * system_server when the running one is older.
+   *
+   * <p>Bump it for anything observable from system_server (RPC add/remove/change, init flow,
+   * hook/intercept semantics). Do not bump it for comments, log text or internal refactors --
+   * every bump costs one system_server soft restart.
+   *
+   * <p>The version lives only in {@link #AGENT_VERSION_TAG} ("albatross-system-agent-vN");
+   * {@link #AGENT_VERSION} is parsed from it, so the two can never drift. The tag is plain
+   * ASCII and clients scan it straight out of the dex bytes (no dexdump, no sidecar file).
+   *
+   * <p>v7: {@link #setIntercept(int, String)} changed from void to a boolean receipt --
+   * whether arming actually took effect; the root service uses it to tell success, older
+   * agents cannot surface an agent-side refusal.
+   *
+   * <p>v8: {@code loadLibrary} returns early when core {@link Albatross#loadLibrary(String, int)}
+   * fails instead of calling {@code createServer} (the old order set the native "initialized"
+   * marker first; after an init failure the process would refuse re-init forever and could
+   * only be recovered by restarting system_server).
+   *
+   * <p>v10: {@code DynamicPluginManager} supports multiple plugin entries per dex -- unload
+   * collects every entry for the exact dex path, calls back in reverse order and catches
+   * per entry; legacy mode reuses one DexClassLoader per dex. (v9 was never shipped: the
+   * DPM change landed directly in v10.)
+   * <p>v11: {@link ActivityManagerServiceH} adds the 2-arg
+   * {@code attachApplicationLocked(IApplicationThread, int)} hook for Android 8.0/8.1
+   * (API &lt;= 27), fixing launch injection and process-name filtering on Android 8.x.
+   */
+  public static final String AGENT_VERSION_TAG = "albatross-system-agent-v11";
+
+  public static final int AGENT_VERSION = parseAgentVersion(AGENT_VERSION_TAG);
+
+  private static int parseAgentVersion(String tag) {
+    int start = tag.lastIndexOf("-v");
+    if (start < 0)
+      throw new IllegalStateException("bad agent version tag: " + tag);
+    return Integer.parseInt(tag.substring(start + 2));
+  }
 
   public static final String NO_FILTER = ":A";
   public static final String SPLIT = ":";
@@ -85,6 +128,10 @@ public class SystemServerInjectAgent extends InjectAgentBase implements SystemSe
       result += 1;
     }
     if (interceptApps.remove(uid) != null) {
+      result += 1;
+    }
+    LaunchFilter.removeUid(uid);
+    if (SettingsProviderH.android_id_maps.remove(uid) != null) {
       result += 1;
     }
     return result;
@@ -162,17 +209,24 @@ public class SystemServerInjectAgent extends InjectAgentBase implements SystemSe
   private SystemServerInjectAgent() {
   }
 
-  public static boolean loadLibrary(String libpath, int albatrossInitFlags, String p1, int p2) {
+  public static boolean loadLibrary(String libpath, int loadFlags, String p1, int p2) {
     try {
-      if (Albatross.loadLibrary(libpath, albatrossInitFlags & 0xffff))
-        Albatross.initRpcClass(UnixRpcServer.class);
+      if (!Albatross.loadLibrary(libpath, loadFlags & 0xffff)) {
+        /* 核心 init 失败就别再 createServer：默认 unix server 一旦建出来，native 侧
+         * server->userData 就被置上，之后每次 load_dex 都被 refuse-re-init 拒绝，
+         * Java API 永远补不回来 —— 只能重启 system_server。 */
+        Albatross.log("SystemServerInjectAgent.loadLibrary: Albatross core init failed; "
+            + "skip createServer to avoid a half-initialized agent (restart system_server to retry)");
+        return false;
+      }
+      Albatross.initRpcClass(UnixRpcServer.class);
       SystemServerInjectAgent server = SystemServerInjectAgent.v();
       UnixRpcServer unixRpcServer = server.createServer(p1, true);
       AppMetaInfo.versionCode = Build.VERSION.SDK_INT;
       AppMetaInfo.packageName = "system_server";
       if (unixRpcServer != null) {
         server.context = Albatross.currentApplication();
-        if ((albatrossInitFlags & FLAG_LOG) != 0) {
+        if ((loadFlags & FLAG_LOG) != 0) {
           try {
             PluginMessage.setMessageSender(server);
           } catch (Exception e) {
@@ -182,8 +236,13 @@ public class SystemServerInjectAgent extends InjectAgentBase implements SystemSe
           PluginMessage.registerPluginMethod();
         }
         if ((p2 & 1) != 0) {
-          if (!server.init())
+          if (!server.init()) {
+            /* 半初始化：RPC 端点已建（native userData 已置上），但系统钩子没装上。
+             * 这个进程之后只能重启 system_server 才能重新加载 agent。 */
+            Albatross.log("SystemServerInjectAgent.loadLibrary: server.init() returned false; "
+                + "agent left half-initialized (unix endpoint up, system hooks missing)");
             return false;
+          }
           if ((p2 & 2) != 0)
             server.initIntercept();
           return server.isInit;
@@ -322,13 +381,25 @@ public class SystemServerInjectAgent extends InjectAgentBase implements SystemSe
   public String getLaunchPackage() {
     if (launcherApp != null)
       return launcherApp;
-    Intent intent = new Intent();
-    intent.addCategory(Intent.CATEGORY_HOME);
-    List<ResolveInfo> resolveInfos = context.getPackageManager().queryIntentActivities(intent, 0);
-    if (resolveInfos.isEmpty())
+    try {
+      Intent intent = new Intent(Intent.ACTION_MAIN);
+      intent.addCategory(Intent.CATEGORY_HOME);
+      /* resolveActivity 走「首选 home」；只查 category（没有 ACTION_MAIN）在部分 ROM 上返回空 */
+      ResolveInfo info = context.getPackageManager()
+          .resolveActivity(intent, PackageManager.MATCH_DEFAULT_ONLY);
+      if (info != null && info.activityInfo != null)
+        launcherApp = info.activityInfo.packageName;
+      if (launcherApp != null)
+        return launcherApp;
+      List<ResolveInfo> resolveInfos = context.getPackageManager().queryIntentActivities(intent, 0);
+      if (resolveInfos.isEmpty())
+        return "";
+      launcherApp = resolveInfos.get(0).activityInfo.packageName;
+      return launcherApp;
+    } catch (Throwable e) {
+      Albatross.log("getLaunchPackage", e);
       return "";
-    launcherApp = resolveInfos.get(0).activityInfo.packageName;
-    return launcherApp;
+    }
   }
 
 
@@ -406,6 +477,8 @@ public class SystemServerInjectAgent extends InjectAgentBase implements SystemSe
       count += Albatross.hookClass(ActivityManagerServiceH.class);
       if (count > 0)
         isInit = true;
+      SettingsProviderH.android_id_maps = new HashMap<>();
+      Albatross.hookClass(SettingsProviderH.class);
     } catch (AlbatrossErr e) {
       Albatross.log("initIntercept", e);
       return 0;
@@ -456,8 +529,11 @@ public class SystemServerInjectAgent extends InjectAgentBase implements SystemSe
   @Override
   public int setInterceptApp(String pkg, boolean clear) {
     try {
-      if (clear)
+      if (clear) {
         interceptApps.clear();
+        /* clear_history_launch 的语义是「重新武装」：过滤项属于上次武装的一部分，一起清掉 */
+        LaunchFilter.clearAll();
+      }
       if (pkg == null)
         return 0;
       if ("all".equals(pkg)) {
@@ -469,16 +545,11 @@ public class SystemServerInjectAgent extends InjectAgentBase implements SystemSe
       appInfo = packageManager.getApplicationInfo(pkg, PackageManager.GET_META_DATA);
       int uid = appInfo.uid;
       if (uid <= SYSTEM_UID) {
+        /* 包 token 必须精确去重：com.foo 不能因为它是 :com.foobar 的前缀而被跳过 */
         String pkgs = interceptApps.get(uid);
-        String insert_item = SPLIT + pkg;
-        if (pkgs != null) {
-          if (!pkgs.contains(insert_item)) {
-            pkgs += insert_item;
-            interceptApps.put(uid, pkgs);
-          }
-        } else {
-          interceptApps.put(uid, insert_item);
-        }
+        String next = PackageTokens.add(pkgs, pkg);
+        if (next != pkgs)
+          interceptApps.put(uid, next);
       } else
         interceptApps.put(uid, pkg);
       return uid;
@@ -505,35 +576,47 @@ public class SystemServerInjectAgent extends InjectAgentBase implements SystemSe
   }
 
   @Override
-  public void setIntercept(int uid, String process) {
-    if (process == null)
-      interceptApps.put(uid, NO_FILTER);
-    else {
-      String pkgs = interceptApps.get(uid);
-      String insertItem = SPLIT + process;
-      if (pkgs != null) {
-        if (!pkgs.contains(insertItem)) {
-          pkgs += insertItem;
-          interceptApps.put(uid, pkgs);
-        }
-      } else
-        interceptApps.put(uid, insertItem);
+  public boolean setIntercept(int uid, String process) {
+    if (!isInit) {
+      Albatross.log("setIntercept: launch hooks not installed (initIntercept missing/failed), uid=" + uid
+          + " process=" + process);
+      return false;
     }
+    if (process == null) {
+      interceptApps.put(uid, NO_FILTER);
+      return true;
+    }
+    if (process.isEmpty())
+      return false;
+    /* 与 setInterceptApp 同一套精确 token 去重（根服务补发包 token 也走这里） */
+    String pkgs = interceptApps.get(uid);
+    String next = PackageTokens.add(pkgs, process);
+    if (next == null)
+      return false;
+    if (next != pkgs)
+      interceptApps.put(uid, next);
+    return PackageTokens.has(next, process);
   }
 
   @Override
   public void removeIntercept(int uid, String pkg) {
-    if (uid > SYSTEM_UID)
+    if (uid > SYSTEM_UID) {
       interceptApps.remove(uid);
-    else {
+      LaunchFilter.removeUid(uid);
+    } else {
       String pkgs = interceptApps.get(uid);
       if (pkgs != null) {
-        String insertItem = SPLIT + pkg;
-        pkgs = pkgs.replace(insertItem, "");
-        if (pkgs.isEmpty()) {
+        /* 精确删除该包 token：com.foo 不能把 :com.foobar 截断成 :bar */
+        String next = PackageTokens.remove(pkgs, pkg);
+        if (next.isEmpty()) {
           interceptApps.remove(uid);
+          LaunchFilter.removeUid(uid);
         } else {
-          interceptApps.put(uid, pkgs);
+          if (next != pkgs)
+            interceptApps.put(uid, next);
+          /* pkg 为 null 时无法定位是哪个包的过滤项，保守不动（只在整 uid 清空时清） */
+          if (pkg != null)
+            LaunchFilter.remove(uid, pkg);
         }
       }
     }
@@ -542,6 +625,45 @@ public class SystemServerInjectAgent extends InjectAgentBase implements SystemSe
   @Override
   public void clearIntercept() {
     interceptApps.clear();
+    LaunchFilter.clearAll();
+  }
+
+  @Override
+  public boolean setInterceptFilter(int uid, String pkg, String processes, String types) {
+    boolean ok = LaunchFilter.update(uid, pkg, processes, types);
+    if (!ok)
+      Albatross.log("setInterceptFilter reject: uid=" + uid + " pkg=" + pkg
+          + " processes=" + processes + " types=" + types);
+    return ok;
+  }
+
+  @Override
+  public String interceptFilterState() {
+    try {
+      JSONObject root = new JSONObject();
+      root.put("all", interceptAll);
+      JSONObject apps = new JSONObject();
+      for (Map.Entry<Integer, List<LaunchFilter.Item>> entry : LaunchFilter.snapshot().entrySet()) {
+        JSONArray items = new JSONArray();
+        for (LaunchFilter.Item item : entry.getValue()) {
+          JSONObject obj = new JSONObject();
+          obj.put("pkg", item.pkg == null ? JSONObject.NULL : item.pkg);
+          obj.put("processes", item.processes);
+          obj.put("types", item.types);
+          items.put(obj);
+        }
+        apps.put(String.valueOf(entry.getKey()), items);
+      }
+      root.put("apps", apps);
+      JSONObject intercept = new JSONObject();
+      for (Map.Entry<Integer, String> entry : interceptApps.entrySet())
+        intercept.put(String.valueOf(entry.getKey()), entry.getValue());
+      root.put("intercept", intercept);
+      return root.toString();
+    } catch (Exception e) {
+      Albatross.log("interceptFilterState", e);
+      return "{}";
+    }
   }
 
 
@@ -572,6 +694,17 @@ public class SystemServerInjectAgent extends InjectAgentBase implements SystemSe
 
   public static boolean disablePlugin(String pluginDexPath, String pluginClassName) {
     return DynamicPluginManager.getInstance().disablePlugin(pluginDexPath, pluginClassName);
+  }
+
+  /**
+   * native 的 android_unload_plugin 按方法名 {@code unloadPluginDex(String)Z} 在
+   * AgentEntryClass 上查找；没有这个方法时 unload_plugin_dex 恒报 METHOD_NO_FIND。
+   * system_server 走 legacy 路径（每个插件一个独立 DexClassLoader），
+   * DPM.unloadPluginDex 会按 legacyLoaderCache 找到 loader 卸钩；补齐后两条路径
+   * （legacy / 零 loader）都走同一个入口。
+   */
+  public static boolean unloadPluginDex(String pluginDexPath) {
+    return DynamicPluginManager.getInstance().unloadPluginDex(pluginDexPath);
   }
 
   static final int flagMask = 75;//FLAG_PERMISSION_REVIEW_REQUIRED + FLAG_PERMISSION_REVOKE_ON_UPGRADE + FLAG_PERMISSION_USER_FIXED + FLAG_PERMISSION_USER_SET

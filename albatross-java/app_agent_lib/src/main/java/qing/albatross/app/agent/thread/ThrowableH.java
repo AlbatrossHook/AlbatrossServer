@@ -18,6 +18,7 @@ package qing.albatross.app.agent.thread;
 import qing.albatross.annotation.MethodBackup;
 import qing.albatross.annotation.MethodHook;
 import qing.albatross.annotation.TargetClass;
+import qing.albatross.core.Albatross;
 
 @TargetClass(Throwable.class)
 public class ThrowableH {
@@ -29,10 +30,13 @@ public class ThrowableH {
   @MethodHook
   public static StackTraceElement[] getOurStackTrace$Hook(Throwable thiz) {
     StackTraceElement[] elements = getOurStackTrace(thiz);
+    String prefix = Albatross.frameworkPrefix();
+    if (prefix.isEmpty())
+      return elements;
     int filter = 0;
     for (StackTraceElement stack : elements) {
       String cls = stack.getClassName();
-      if (cls != null && cls.contains("qing.albatross")) {
+      if (cls != null && cls.startsWith(prefix)) {
         filter++;
       }
     }
@@ -42,7 +46,7 @@ public class ThrowableH {
     int idx = 0;
     for (StackTraceElement stack : elements) {
       String cls = stack.getClassName();
-      if (cls != null && cls.contains("qing.albatross")) {
+      if (cls != null && cls.startsWith(prefix)) {
 //        Albatross.log("filter stack " + stack);
       } else {
         newStack[idx++] = stack;

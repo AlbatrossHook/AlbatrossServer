@@ -17,7 +17,6 @@ package qing.albatross.android.system_server;
 
 import static android.os.Process.SYSTEM_UID;
 import static qing.albatross.android.system_server.SystemServerInjectAgent.NO_FILTER;
-import static qing.albatross.android.system_server.SystemServerInjectAgent.SPLIT;
 import static qing.albatross.android.system_server.SystemServerInjectAgent.shouldInterceptUid;
 
 import android.content.Intent;
@@ -59,7 +58,18 @@ public class ActivityManagerServiceH {
 
 
   @MethodBackup
-  @MethodHook(value = {"android.app.IApplicationThread", "int", "int", "long"}, maxSdk = 33)
+  @MethodHook(value = {"android.app.IApplicationThread", "int"}, maxSdk = 27)
+  static boolean attachApplicationLocked$Hook_O(Object ams, Object iApplicationThread, int pid) {
+    int callingUid = resolveUidByPid(ams, pid);
+    if (callingUid >= 0) {
+      interceptCheck(ams, pid, callingUid);
+    }
+    return attachApplicationLocked$Hook_O(ams, iApplicationThread, pid);
+  }
+
+
+  @MethodBackup
+  @MethodHook(value = {"android.app.IApplicationThread", "int", "int", "long"}, minSdk = 28, maxSdk = 33)
   static boolean attachApplicationLocked(Object ams, Object iApplicationThread,
                                          int pid, int callingUid, long startSeq) {
     interceptCheck(ams, pid, callingUid);
@@ -83,13 +93,43 @@ public class ActivityManagerServiceH {
   }
 
 
+  private static int resolveUidByPid(Object ams, int pid) {
+    try {
+      if (ams == null || mPidsSelfLocked == null)
+        return -1;
+      Object pids = mPidsSelfLocked.get(ams);
+      if (pids == null)
+        return -1;
+      Object processRecord;
+      if (pids instanceof SparseArray) {
+        processRecord = ((SparseArray<?>) pids).get(pid);
+      } else {
+        processRecord = PidMapH.get(pids, pid);
+      }
+      if (processRecord == null)
+        return -1;
+      if (ProcessRecordH.uid != null) {
+        return ProcessRecordH.uid.get(processRecord);
+      }
+      if (ProcessRecordH.info != null) {
+        ApplicationInfo applicationInfo = ProcessRecordH.info.get(processRecord);
+        if (applicationInfo != null) {
+          return applicationInfo.uid;
+        }
+      }
+    } catch (Throwable e) {
+      Albatross.log("resolveUidByPid", e);
+    }
+    return -1;
+  }
+
+
   private static void interceptCheck(Object ams, int pid, int callingUid) {
     if (mActivityManagerService == null)
       mActivityManagerService = ams;
     String interceptCondition = shouldInterceptUid(callingUid);
     if (interceptCondition != null && SystemServerInjectAgent.v().getSubscriberSize() > 0) {
       try {
-        JSONObject jsonObject = new JSONObject();
         Object pids = mPidsSelfLocked.get(ams);
         Object processRecord;
         if (pids instanceof SparseArray) {
@@ -103,7 +143,9 @@ public class ActivityManagerServiceH {
         if (applicationInfo != null) {
           pkg = applicationInfo.packageName;
           if (callingUid <= SYSTEM_UID && !interceptCondition.contains(NO_FILTER)) {
-            if (!interceptCondition.contains(SPLIT + pkg))
+            /* 包 token 精确匹配：规则里有 :com.foobar 时，com.foo 的进程不能误命中
+             * （旧 contains(":com.foo") 会命中 :com.foobar 的前缀）。 */
+            if (!PackageTokens.has(interceptCondition, pkg))
               return;
           }
         }
@@ -122,6 +164,12 @@ public class ActivityManagerServiceH {
             componentType = HostingRecordH.getType(hostingRecord);
           }
         }
+        /* 二级过滤：uid 命中后再按 (包名, 进程名, 组件类型) 收窄。不命中就完全不广播——
+         * 根服务/Python 订阅者都不会注入，也没有 ack 与 removeIntercept 的副作用。
+         * 组件类型是「进程创建原因」（HostingRecord），不是每次组件启动。 */
+        if (!LaunchFilter.matches(callingUid, pkg, processName, componentType))
+          return;
+        JSONObject jsonObject = new JSONObject();
         if (componentType != null) {
           jsonObject.put("type", componentType);
           jsonObject.put("name", name);

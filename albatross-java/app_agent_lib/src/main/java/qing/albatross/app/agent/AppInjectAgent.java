@@ -16,6 +16,7 @@
 package qing.albatross.app.agent;
 
 import static qing.albatross.agent.Const.CLEANUP_LOG;
+import static qing.albatross.agent.Const.DEX_ALREADY_LOAD;
 import static qing.albatross.agent.Const.DEX_LOAD_FAIL;
 import static qing.albatross.agent.Const.FLAG_LOG;
 import static qing.albatross.agent.Const.REDIRECT_LOG;
@@ -79,6 +80,23 @@ import qing.albatross.tracker.StringSinker;
 
 public class AppInjectAgent extends InjectAgentBase implements AppApi {
 
+  /**
+   * 装钩时的内联防护参数。
+   * <p>
+   * 阈值 32 = ART 的 kDefaultInlineMaxCodeUnits（小于它就是防护空洞）。
+   * 调用方发现必须**异步**：launch/attach 期间这些 hook 装在主线程上，而"把 app 里所有含调用点
+   * 的类加载起来 + decompile"在大 app（doubao）上是秒级×几十个靶，同步做会把 app agent 的
+   * init RPC（10s）拖超时，表现为 launch 注入失败。装钩本身仍然同步生效（entry 已换、
+   * 未来的内联已被 dontbother + TryBuildAndInline 钩子挡住），异步补的只是撤销**装钩前**
+   * 已经存在的内联副本。
+   * 大 dex 全扫会触发 inline hook 的扫描风暴，这里用类名直查跳过全扫。
+   */
+  private static void enableInlinePrevent() {
+    Albatross.setInlineMaxCodeUnits(32);
+    Albatross.setInlinePreventAsync(true);
+  }
+
+
   public static AppInjectAgent v() {
     return SingletonHolder.instance;
   }
@@ -89,12 +107,6 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
 
   @Override
   public native void onLibLoad(String lib, String threadName);
-
-
-  static class MySinker extends DefaultSinker {
-
-  }
-
 
   @Override
   public boolean traceCall(boolean onlyMainThread) {
@@ -268,8 +280,17 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
         .append(",\"timeout_ms\":").append(OceanTracker.getTraceTimeout())
         .append(",\"max_events\":").append(OceanTracker.getTraceMaxEvents())
         .append(",\"elapsed_ms\":").append(OceanTracker.getWindowElapsedMs())
-        .append(",\"events\":").append(events)
-        .append('}');
+        .append(",\"events\":").append(events);
+    /* 追踪输出队列状态：blocked>0 = 写线程跟不上（事件被背压），
+     * dropped>0 = 写线程停摆后发生退化丢弃。排查"日志丢没丢"直接看这两个数。 */
+    long[] logStats = PluginMessage.logQueueStats();
+    if (logStats != null) {
+      sb.append(",\"log_blocked\":").append(logStats[0])
+          .append(",\"log_blocked_ms\":").append(logStats[1])
+          .append(",\"log_dropped\":").append(logStats[2])
+          .append(",\"log_pending\":").append(logStats[3]);
+    }
+    sb.append('}');
     return sb.toString();
   }
 
@@ -342,7 +363,7 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
 
   @Override
   public boolean traceNativeFunction(String libName, String symbol, long address,
-                                     int timeoutMs, int maxEvents, int flags, String logPath) {
+      int timeoutMs, int maxEvents, int flags, String logPath) {
     String path = logPath;
     if (path == null) {
       // 默认落盘到应用 files/native 下, 时间戳命名防覆盖
@@ -368,7 +389,9 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
     return AlbNative.stalkerTraceDump(maxBytes);
   }
 
-  /** native 日志/trace 落盘目录: 应用 files/native(无 Application 时按包名兜底) */
+  /**
+   * native 日志/trace 落盘目录: 应用 files/native(无 Application 时按包名兜底)
+   */
   private static File nativeLogDir() {
     Application application = Albatross.currentApplication();
     File logDir;
@@ -460,18 +483,186 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
   }
 
 
+  /* 平台白名单 handler 的定义与判据在 UncaughtHandlerCapture（纯逻辑、host JVM 可单测）：
+   * ThreadHook 的 set 钩子也要用它来判断"这次 set 是平台自己在装 handler，必须真装"，
+   * 单一真源避免两处漂移。这里保留同名包装让调用点/文档坐标不变。 */
+  private static boolean isPlatformUncaughtHandler(Thread.UncaughtExceptionHandler handler) {
+    return UncaughtHandlerCapture.isPlatformHandler(handler);
+  }
+
+  /* resetExceptionHandler() 在注入与 Application 创建各阶段会被调用多次，原 handler 只能
+   * 记录"第一次覆盖前的平台 handler"：每次重抓会把上一次自己的 handler 记进来 ⇒ 崩溃时
+   * 自调用（无限递归）。originalUncaughtHandler 非空即已抓到，之后不再改。 */
+  private static final Object crashHandlerLock = new Object();
+  private static volatile Thread.UncaughtExceptionHandler crashHandler;
+  private static volatile Thread.UncaughtExceptionHandler originalUncaughtHandler;
+  /* 注入前进程里的真实 default handler（平台 handler，或 app 在注入前自己注册的）。
+   * 只用于让 app 调 Thread.getDefaultUncaughtExceptionHandler() 时看到"我们没来过"的值
+   * （ThreadHook 的 get 影子值），**绝不调用它**。 */
+  private static volatile Thread.UncaughtExceptionHandler preExistingUncaughtHandler;
+  private static volatile boolean preExistingCaptured;
+  /* 注入时被我们顶掉的非平台 handler（app 自己的上报 handler），只用于崩溃时打一行日志，
+   * 永不调用。 */
+  private static volatile String skippedAppHandlerName;
+
+  /**
+   * 记录被我们覆盖前的真实 handler（幂等，每次 reset 都可调用）：
+   * <ul>
+   *   <li>{@code preExistingUncaughtHandler}：第一次见到的**合格** handler（平台或 app 的），
+   *       只用于 app 调 get 时的影子值，永不调用；</li>
+   *   <li>{@code originalUncaughtHandler}：只收白名单里的平台类，崩溃时唯一允许回调的对象。
+   *       当前是 app handler 就不记录（保持 null），崩溃时也就绝不会回调它。</li>
+   * </ul>
+   * 注入太早（系统 handler 还没装好，拿到 null）时下次 reset 会再试；已抓到就不再改。
+   * 拿到 null 或我们自己的 CrashHandler 时**什么都不写**（尤其不能置 preExistingCaptured），
+   * 否则会把"注入前 handler"冻死在坏值上，平台 handler 之后再也采纳不进来——崩溃时
+   * FATAL/dropbox 整链消失（2026-11-12 审核 P1 第 2 条）。判断逻辑在
+   * {@link UncaughtHandlerCapture#plan}（纯逻辑，host JVM 单测覆盖）。
+   */
+  private static void captureOriginalUncaughtHandler() {
+    if (originalUncaughtHandler != null && preExistingCaptured)
+      return;
+    /* 必须读**真实字段**（ThreadHook.realDefaultHandler）：get 钩子装好后
+     * Thread.getDefaultUncaughtExceptionHandler() 返回的是 app 可见影子值，影子值一旦被
+     * 冻结成 null（注入早于平台 handler 安装），平台 handler 就永远记不下来——崩溃时
+     * FATAL/dropbox 整链消失。 */
+    Thread.UncaughtExceptionHandler current = ThreadHook.realDefaultHandler();
+    UncaughtHandlerCapture.Plan plan = UncaughtHandlerCapture.plan(current,
+        isPlatformUncaughtHandler(current), CrashHandler.class.getName(), preExistingCaptured,
+        originalUncaughtHandler != null, skippedAppHandlerName);
+    if (plan == null)
+      return;
+    if (plan.capturePreExisting) {
+      preExistingCaptured = true;
+      preExistingUncaughtHandler = plan.preExisting;
+    }
+    if (plan.original != null)
+      originalUncaughtHandler = plan.original;
+    if (plan.skippedAppHandlerName != null)
+      skippedAppHandlerName = plan.skippedAppHandlerName;
+  }
+
+  /**
+   * app 视角的默认 handler：注入前进程里的真实 handler（平台 handler，或 app 在注入前
+   * 自己注册的那个）。app 后续的 set 由 ThreadHook 记影子值，优先级更高。
+   */
+  private static Thread.UncaughtExceptionHandler appVisibleDefaultHandler() {
+    if (originalUncaughtHandler != null)
+      return originalUncaughtHandler;
+    return preExistingCaptured ? preExistingUncaughtHandler : null;
+  }
+
+  /* ThreadHook（get/set 影子值）必须在**装 CrashHandler 之前**装好：
+   *   - launch 走 init()（setArgV0 的 requestWait，主线程、Application 创建之前）；
+   *   - attach 没有 setArgV0/init 链，只能在这里装——否则 resetExceptionHandler() 真实装好
+   *     CrashHandler 后，app 一次 Thread.getDefaultUncaughtExceptionHandler() 就拿到
+   *     …AppInjectAgent$CrashHandler（类名即注入证据）。
+   * **默认装，不跟 FLAG_ANTI_DETECTION**（2026-11-12 审核 P1 第 3 条）：
+   *   - CrashHandler 是无条件安装的（落本地崩溃日志、崩溃时只回调平台白名单 handler 是
+   *     框架的基本行为，与反检测无关），所以"app 不该看见我们"也必须无条件成立——否则
+   *     默认部署（ANTI_DETECTION 关）下 get 直接返回 AppInjectAgent$CrashHandler；
+   *   - set 影子值同时也是崩溃硬约定的一半：app 自己注册的 handler 只记不用，绝不能让它
+   *     真的装进 Thread 字段——否则崩溃会先交给 app 的上报 handler，框架的崩溃处理和系统的
+   *     FATAL/dropbox 都不跑。反检测只是顺带收益，不是这条的必要条件。
+   * 平台自己的 handler 安装例外（见 ThreadHook.setDefaultUncaughtExceptionHandler$Hook）：
+   * 它是白名单对象，必须真的装进字段，我们下一次 reset 再采纳并顶回来。
+   * 幂等；失败只记日志，不阻断注入。 */
+  private static volatile boolean threadHookReady;
+
+  private static void ensureThreadHook(String where) {
+    if (threadHookReady)
+      return;
+    try {
+      int res = Albatross.hookClass(ThreadHook.class);
+      /* res 是成功装上的钩子数：0 表示一个都没装（框架未 init 等），不能置 hooked ——
+       * realDefaultHandler() 走 backup 时那是未绑定的 native 桩（调用即崩）。
+       * CLASS_ALREADY_HOOK 也只说明"类之前装过/部分装过"，**不代表**这个实例的 backup
+       * 已经绑定（线上出现过 ALREADY + backup 未绑，第一个 get 直接 ULE）。
+       * 所以置位交给 ThreadHook.markHooked()：它会先探测 backup 真能调用，失败返回
+       * false、hooked 保持 false，realDefaultHandler 走影子值而不是打死进程。 */
+      boolean hooked = false;
+      if (res > 0 || res == Albatross.CLASS_ALREADY_HOOK) {
+        hooked = ThreadHook.markHooked();
+        if (hooked) {
+          threadHookReady = true;
+        }
+      }
+      Albatross.log("hook ThreadHook(" + where + ") result:" + res
+          + (res > 0 || res == Albatross.CLASS_ALREADY_HOOK
+          ? (hooked ? " backup:ready" : " backup:UNBOUND, keep hooked=false") : ""));
+    } catch (Throwable e) {
+      Albatross.log("hook ThreadHook(" + where + ") fail", e);
+    }
+  }
+
   private static void resetExceptionHandler() {
-    Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
-      Context context = Albatross.currentApplication();
-      writeCrashLogToLocal(context, t.getName(), e);
-      Albatross.log("exception occur:" + t.getName(), e);
+    /* 影子值钩子要先于 CrashHandler 真实安装：attach 路径没有 init()，这里是唯一时机。 */
+    ensureThreadHook("reset");
+    // 每次进来都补抓一次（幂等）：注入早于系统 handler 安装时，后续 reset 还能拿到。
+    captureOriginalUncaughtHandler();
+    Thread.UncaughtExceptionHandler handler = crashHandler;
+    if (handler == null) {
+      synchronized (crashHandlerLock) {
+        handler = crashHandler;
+        if (handler == null) {
+          handler = new CrashHandler();
+          crashHandler = handler;
+        }
+      }
+    }
+    /* 先喂 app 可见的默认值（装钩前/注入前的 handler），再装真实 handler：顺序反了的话
+     * ThreadHook 首次类初始化会把我们自己的 CrashHandler 当成"系统默认"记下来。 */
+    ThreadHook.setInitialDefaultHandler(appVisibleDefaultHandler());
+    /* 真实安装走 ThreadHook：装钩后直接调 Thread.setDefaultUncaughtExceptionHandler 会被
+     * set 钩子当成 app 的注册吞掉。 */
+    ThreadHook.installDefaultHandler(handler);
+  }
+
+  /**
+   * 崩溃处理：① 先落本地 crash log（系统 handler 会直接杀进程，之后没机会写）
+   * ② 只有原 handler 是白名单里的平台 handler 才交还给它，让 AndroidRuntime/AMS 正常
+   * 记录 FATAL EXCEPTION 与 data_app_crash 并走系统崩溃流程（它自己会杀进程）；
+   * app 注册的 handler 一律不调用（只打一行日志），避免把异常上报给 app。
+   * ③ 拿不到平台 handler、或它异常返回（正常实现 finally 里 killProcess）时，用旧的
+   * sleep + System.exit 兜底。
+   * 每一步单独 try/catch：崩溃处理自己再抛异常会让进程以更难诊断的方式死掉。
+   */
+  private static final class CrashHandler implements Thread.UncaughtExceptionHandler {
+    @Override
+    public void uncaughtException(Thread t, Throwable e) {
+      try {
+        Context context = Albatross.currentApplication();
+        writeCrashLogToLocal(context, t.getName(), e);
+      } catch (Throwable ignored) {
+      }
+      try {
+        Albatross.log("exception occur:" + t.getName(), e);
+      } catch (Throwable ignored) {
+      }
+      Thread.UncaughtExceptionHandler original = originalUncaughtHandler;
+      if (isPlatformUncaughtHandler(original)) {
+        try {
+          original.uncaughtException(t, e);
+        } catch (Throwable ignored) {
+          // 系统 handler 自身失败（如系统进程已死）：继续走兜底退出
+        }
+      } else {
+        // 注入时默认 handler 是 app 自己的（正在被我们顶掉），绝不回调它；
+        // 没有平台 handler 可用就只能走下面的 sleep + exit 兜底。
+        try {
+          Albatross.log("skip non-platform uncaught handler: "
+              + (skippedAppHandlerName != null ? skippedAppHandlerName : "none")
+              + " (thread " + t.getName() + ")");
+        } catch (Throwable ignored) {
+        }
+      }
       try {
         Thread.sleep(1200);
       } catch (InterruptedException ex) {
-        throw new RuntimeException(ex);
+        Thread.currentThread().interrupt();
       }
       System.exit(1);
-    });
+    }
   }
 
   static void checkAppCreate() {
@@ -501,8 +692,34 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
   static Context fakeContext;
   static String injectStatus;
 
-  public static boolean loadLibrary(String extraInfo, int albatrossInitFlags, String pluginDexPath, String pluginLibrary, String className, String pluginParams, int pluginFlags) {
-    initFlags = albatrossInitFlags;
+  static class LaterInjectPlugin {
+    String pluginDexPath;
+    String pluginLibrary;
+    String className;
+    String pluginParams;
+    int pluginFlags;
+
+
+    public LaterInjectPlugin(String pluginDexPath, String pluginLibrary, String className, String pluginParams, int pluginFlags) {
+      this.pluginDexPath = pluginDexPath;
+      this.pluginLibrary = pluginLibrary;
+      this.className = className;
+      this.pluginParams = pluginParams;
+      this.pluginFlags = pluginFlags;
+    }
+  }
+
+  /* launch 时 loadLibrary 只把插件入队，真正的构造/加载在 init()（setArgV0 的 requestWait
+   * 里，主线程、Application 创建之前）做：把插件 dex 加载挪出注入窗口，避免拖长
+   * "注入完成才 ack" 的等待（agent 侧 broadcast ack 只有 3s）。
+   * 入队（注入 worker）与出队（主线程 init）跨线程：用 pluginLock 串行化 + volatile
+   * 发布；agentInited 置位后再来的 loadLibrary 直接即时加载（见 loadLibrary 的注释）。 */
+  private static final Object pluginLock = new Object();
+  static volatile List<LaterInjectPlugin> laterInjectPlugins;
+  static volatile boolean agentInited;
+
+  public static boolean loadLibrary(String extraInfo, int loadFlags, String pluginDexPath, String pluginLibrary, String className, String pluginParams, int pluginFlags) {
+    initFlags = loadFlags;
     ThreadConfig.notTraceMe();
     Albatross.initRpcClass(UnixRpcServer.class);
     AppInjectAgent injectEntry = AppInjectAgent.v();
@@ -516,9 +733,10 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
         Context context = instrumentation.getContext();
         if (context == null) {
           var thread = Albatross.ActivityThreadH.currentActivityThread();
-          ApplicationInfo appInfo = thread.mBoundApplication.appInfo;
+          Object boundApplication = Albatross.ActivityThreadH.mBoundApplication.get(thread);
+          ApplicationInfo appInfo = Albatross.AppBindData.appInfo.get(boundApplication);
           AppMetaInfo.packageName = appInfo.packageName;
-          fakeContext = ContextImpl.createAppContext(thread, thread.mBoundApplication.info);
+          fakeContext = ContextImpl.createAppContext(thread, Albatross.AppBindData.info.get(boundApplication));
         }
         Albatross.getMainHandler().post(AppInjectAgent::checkAppCreate);
       } else {
@@ -539,7 +757,7 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
       }
     } else {
       injectStatus = "attach";
-      Albatross.setInlineMaxCodeUnits(20);
+      enableInlinePrevent();
       Albatross.log("AppInjectAgent attach:" + Albatross.currentPackageName());
       if (extraInfo != null && !extraInfo.contains(":")) {
         AppMetaInfo.signature = extraInfo;
@@ -551,14 +769,16 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
       PluginMessage.registerPluginMethod();
       OceanLogger.registerLogger();
     } else {
-      if ((albatrossInitFlags & FLAG_LOG) != 0) {
+      if ((loadFlags & FLAG_LOG) != 0) {
         try {
           PluginMessage.setMessageSender(injectEntry);
         } catch (Exception e) {
           throw new RuntimeException(e);
         }
         try {
-          OceanLogger.registerLogger(PluginMessage.class.getDeclaredMethod("log", String.class));
+          /* 追踪事件行走无损通道：队列满时阻塞写线程对应的生产者，不丢事件行。
+           * 普通 Albatross.log/插件日志仍走 log() 的 best-effort 语义。 */
+          OceanLogger.registerLogger(PluginMessage.class.getDeclaredMethod("traceLog", String.class));
         } catch (NoSuchMethodException e) {
           Albatross.log("registerLogger fail", e);
         }
@@ -573,6 +793,25 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
       appContextCreateInit(injectStatus, fakeContext);
     }
     Albatross.log("AppInjectAgent " + injectStatus + ":" + AppMetaInfo.packageName);
+    if (pluginDexPath == null) {
+      // 调试模式：只加载 app_agent(AppApi 的 RPC 已就绪)，不要求配置插件
+      Albatross.log("no plugin, agent only");
+      return true;
+    }
+    if ("launch".equals(injectStatus)) {
+      synchronized (pluginLock) {
+        if (!agentInited) {
+          if (laterInjectPlugins == null) {
+            laterInjectPlugins = new ArrayList<>();
+          }
+          laterInjectPlugins.add(new LaterInjectPlugin(pluginDexPath, pluginLibrary, className, pluginParams, pluginFlags));
+          return true;
+        }
+      }
+      /* init()（setArgV0 的 requestWait）已经跑过——比如插件晚于 init 才下发（二次
+       * load_dex / 迟到的规则）。这时再入队没人消费，直接走即时加载路径。 */
+      Albatross.log("agent already inited, load plugin immediately: " + pluginDexPath);
+    }
     return appendPlugin(pluginDexPath, pluginLibrary, className, pluginParams, pluginFlags) == 0;
   }
 
@@ -585,8 +824,8 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
       try {
         if (ThreadHook.watchThread) {
           Albatross.log("try hook thread");
-          int r = Albatross.hookClass(ThreadHook.class);
-          Albatross.log("hook thread result：" + r);
+//          int r = Albatross.hookClass(ThreadHook.class);
+//          Albatross.log("hook thread result：" + r);
           Albatross.hookClass(ThreadPoolExecutorH.class);
         } else {
           Albatross.log("skip hook thread");
@@ -622,11 +861,18 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
     if (application != null) {
       if (plugin.load(AppInjectAgent.v())) {
         Class<? extends Application> applicationClass = application.getClass();
-        plugin.beforeNewApplicationCall(applicationClass.getClassLoader(), applicationClass.getName(), application.getBaseContext());
-        plugin.afterNewApplicationCall(application);
-        plugin.beforeApplicationCreateCall(application);
-        plugin.afterApplicationCreateCall(application);
+        /* patch/launch 窗口里 agent 还没来得及开异步调用方发现（enableInlinePrevent 在 attach
+         * 与 Instrumentation 钩子里才有），而插件回调要装钩（hookClass），同步发现会持着插件锁
+         * 把主线程拖成 ANR（实测过大 app 上 39.8s/168 万次命中）。
+         * 这里只覆盖本线程：框架自己的 Instrumentation 装钩必须"装钩即完整"，不能跟着变异步。 */
+        Albatross.runWithAsyncInlinePrevent(() -> {
+          plugin.beforeNewApplicationCall(applicationClass.getClassLoader(), applicationClass.getName(), application.getBaseContext());
+          plugin.afterNewApplicationCall(application);
+          plugin.beforeApplicationCreateCall(application);
+          plugin.afterApplicationCreateCall(application);
+        });
       } else {
+        instance.removePlugin(plugin);
         return DEX_LOAD_FAIL;
       }
     } else {
@@ -648,12 +894,17 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
         }
         if (context == null) {
           var thread = Albatross.ActivityThreadH.currentActivityThread();
-          context = ContextImpl.createAppContext(thread, thread.mBoundApplication.info);
+          Object boundApplication = Albatross.ActivityThreadH.mBoundApplication.get(thread);
+          context = ContextImpl.createAppContext(thread, Albatross.AppBindData.info.get(boundApplication));
           fakeContext = context;
         }
         if (plugin.load(AppInjectAgent.v())) {
-          plugin.beforeNewApplicationCall(null, null, context);
+          /* 同上：patch 状态（Instrumentation 已建、Application 未建）是 ANR 的实际现场，
+           * 那时 enableInlinePrevent 还没跑过。 */
+          final Context pluginContext = context;
+          Albatross.runWithAsyncInlinePrevent(() -> plugin.beforeNewApplicationCall(null, null, pluginContext));
         } else {
+          instance.removePlugin(plugin);
           return DEX_LOAD_FAIL;
         }
       }
@@ -690,7 +941,7 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
     public static Application newApplication$Hook(Instrumentation instrumentation, ClassLoader cl, String className, Context context) {
       if (!isNewApplication) {
         isNewApplication = true;
-        Albatross.setInlineMaxCodeUnits(20);
+        enableInlinePrevent();
         appContextCreateInit(injectStatus, context);
         Albatross.log("begin call plugin beforeNewApplication");
         Map<String, AlbatrossPlugin> pluginTable = DynamicPluginManager.getInstance().getPluginCache();
@@ -745,101 +996,6 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
     }
   }
 
-
-  static boolean hookInstrumentation(Class<? extends Instrumentation> instrumentationClass) {
-    try {
-      //instance method
-      Method newApplication = ReflectUtils.findMethod(instrumentationClass, "newApplication", ClassLoader.class, String.class, Context.class);
-      //instance method
-      Method callApplicationOnCreate = ReflectUtils.findMethod(instrumentationClass, "callApplicationOnCreate", Application.class);
-      Albatross.hookInstruction(newApplication, 0, new InstructionListener(true) {
-
-        @Override
-        public void onEnter(Member method, Object self, int dexPc, InvocationContext invocationContext) {
-          if (!isNewApplication) {
-            isNewApplication = true;
-            Albatross.setInlineMaxCodeUnits(20);
-            Context context = invocationContext.getParamObject(3, Context.class);
-            String className = invocationContext.getParamObject(2, String.class);
-            ClassLoader cl = invocationContext.getParamObject(1, ClassLoader.class);
-            appContextCreateInit(injectStatus, context);
-            Albatross.log("begin call plugin beforeNewApplication");
-            Map<String, AlbatrossPlugin> pluginTable = DynamicPluginManager.getInstance().getPluginCache();
-            for (AlbatrossPlugin plugin : pluginTable.values()) {
-              try {
-                plugin.beforeNewApplication(cl, className, context);
-              } catch (Throwable e) {
-                Albatross.log("call " + plugin.pluginName() + " beforeNewApplication err", e);
-              }
-            }
-            Albatross.log("begin call app newApplication");
-          }
-
-        }
-
-        @Override
-        public void onReturn(Member method, Object ret, int dexPc, InvocationContext invocationContext) {
-          Albatross.log("begin call plugin afterNewApplication:" + ret);
-          Application application = (Application) ret;
-          resetExceptionHandler();
-          Map<String, AlbatrossPlugin> pluginTable = DynamicPluginManager.getInstance().getPluginCache();
-          for (AlbatrossPlugin plugin : pluginTable.values()) {
-            try {
-              plugin.afterNewApplication(application);
-            } catch (Throwable e) {
-              Albatross.log("call " + plugin.pluginName() + " afterNewApplication err", e);
-            }
-          }
-        }
-      });
-
-
-      Albatross.hookInstruction(callApplicationOnCreate, 0, new InstructionListener(true) {
-        Application app;
-
-        @Override
-        public void onEnter(Member method, Object self, int dexPc, InvocationContext invocationContext) {
-          if (!isApplicationOnCreateCalled) {
-            isApplicationOnCreateCalled = true;
-            Albatross.syncAppClassLoader();
-            Albatross.log("begin call plugin beforeApplicationCreate by hookInstruction");
-            Map<String, AlbatrossPlugin> pluginTable = DynamicPluginManager.getInstance().getPluginCache();
-            Application app = invocationContext.getParamObject(1, Application.class);
-            this.app = app;
-            for (AlbatrossPlugin plugin : pluginTable.values()) {
-              plugin.beforeApplicationCreateCall(app);
-            }
-            Albatross.log("begin call app callApplicationOnCreate");
-          } else {
-            this.app = null;
-          }
-
-        }
-
-        @Override
-        public void onReturn(Member method, Object ret, int dexPc, InvocationContext invocationContext) {
-          Albatross.syncAppClassLoader();
-          resetExceptionHandler();
-          if (this.app != null) {
-            Albatross.log("begin call plugin afterApplicationCreate");
-            Map<String, AlbatrossPlugin> pluginTable = DynamicPluginManager.getInstance().getPluginCache();
-            for (AlbatrossPlugin plugin : pluginTable.values()) {
-              plugin.afterApplicationCreateCall(app);
-            }
-            resetExceptionHandler();
-            this.app = null;
-          }
-        }
-      });
-      Albatross.log("hook instrumentation:" + instrumentationClass.getName());
-      return true;
-    } catch (NoSuchMethodException e) {
-      Albatross.log("hook instrumentation err", e);
-    }
-    return false;
-  }
-
-
   @TargetClass(targetExec = ExecutionOption.DO_NOTHING, hookerExec = ExecutionOption.DO_NOTHING)
   static class InstrumentationConstructorHook {
 
@@ -853,7 +1009,7 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
         isNewApplication = true;
         appContextCreateInit("launch", context);
         Albatross.log("begin call plugin beforeNewApplication from class");
-        Albatross.setInlineMaxCodeUnits(20);
+        enableInlinePrevent();
         Map<String, AlbatrossPlugin> pluginTable = DynamicPluginManager.getInstance().getPluginCache();
         for (AlbatrossPlugin plugin : pluginTable.values()) {
           try {
@@ -885,7 +1041,7 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
         Context context = application1.getBaseContext();
         appContextCreateInit("launch", context);
         Albatross.log("application create and  call plugin beforeNewApplication from " + injectStatus);
-        Albatross.setInlineMaxCodeUnits(20);
+        enableInlinePrevent();
         Map<String, AlbatrossPlugin> pluginTable = DynamicPluginManager.getInstance().getPluginCache();
         Class<?> clazz = application1.getClass();
         for (AlbatrossPlugin plugin : pluginTable.values()) {
@@ -943,14 +1099,57 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
 
   public static void init() {
     Albatross.log("AppInjectAgent.init");
-    Map<String, AlbatrossPlugin> pluginTable = DynamicPluginManager.getInstance().getPluginCache();
-    for (AlbatrossPlugin plugin : pluginTable.values()) {
-      if (plugin.load(AppInjectAgent.v())) {
-        plugin.beforeMakeApplication();
-      } else {
-        Albatross.log("plugin load return false:" + plugin.getClass());
-        return;
+    /* launch 路径的装钩点（主线程、Application 创建之前）。attach 路径没有 init()，
+     * 由 resetExceptionHandler 里的同一个 helper 兜住。默认装（不跟 ANTI_DETECTION），
+     * 原因见 ensureThreadHook 的注释。 */
+    ensureThreadHook("init");
+    DynamicPluginManager instance = DynamicPluginManager.getInstance();
+    List<LaterInjectPlugin> deferred;
+    synchronized (pluginLock) {
+      agentInited = true;
+      deferred = laterInjectPlugins;
+      laterInjectPlugins = null;
+    }
+    if (deferred != null) {
+      int[] reason = new int[1];
+      for (LaterInjectPlugin plugin : deferred) {
+        reason[0] = 0;
+        AlbatrossPlugin p = instance.appendPlugin(plugin.pluginDexPath, plugin.pluginLibrary, plugin.className, plugin.pluginParams, plugin.pluginFlags, reason);
+        if (p == null) {
+          /* DEX_ALREADY_LOAD 不是失败（同一 dex+类已在缓存里，之后由下面的循环统一 load），
+           * 不能混在 "load fail" 里误导排障。 */
+          if (reason[0] == DEX_ALREADY_LOAD)
+            Albatross.log("plugin already loaded: " + plugin.pluginDexPath);
+          else
+            Albatross.log("plugin create fail(" + reason[0] + "): " + plugin.pluginDexPath);
+        }
       }
+      deferred.clear();
+    }
+    Map<String, AlbatrossPlugin> pluginTable = instance.getPluginCache();
+    List<AlbatrossPlugin> failed = null;
+    for (AlbatrossPlugin plugin : pluginTable.values()) {
+      /* 插件在 Application 创建之前加载并可能装钩（launch --plugin 的 deferred 路径），
+       * 这里同样不能做同步全 app 调用方发现 —— 主线程会停在 init 里几十秒。 */
+      boolean[] loaded = new boolean[1];
+      Albatross.runWithAsyncInlinePrevent(() -> {
+        if (plugin.load(AppInjectAgent.v())) {
+          loaded[0] = true;
+          plugin.beforeMakeApplication();
+        }
+      });
+      if (loaded[0])
+        continue;
+      /* load 失败的插件从列表里摘掉：留在缓存里会让后面的 beforeNewApplication /
+       * beforeApplicationCreate 继续打到一个没初始化成功的插件上。 */
+      Albatross.log("plugin load fail, remove: " + plugin.getClass());
+      if (failed == null)
+        failed = new ArrayList<>();
+      failed.add(plugin);
+    }
+    if (failed != null) {
+      for (AlbatrossPlugin plugin : failed)
+        instance.removePlugin(plugin);
     }
     try {
       Albatross.hookClass(InstrumentationConstructorHook.class, Instrumentation.class);
@@ -982,4 +1181,17 @@ public class AppInjectAgent extends InjectAgentBase implements AppApi {
     }
     return stringBuilder.toString();
   }
+  @Override
+  public String getClassLoaderCensus() {
+    return Albatross.classLoaderCensus();
+  }
+
+  @Override
+  public String getAppVisibleUncaughtHandler() {
+    /* 本方法不是 ThreadGroup 调用方 ⇒ get 钩子返回 app 可见影子值，正是 app 会看到的。
+     * 没装 ThreadHook（未开 ANTI_DETECTION 或装钩失败）时就是真实字段。 */
+    Thread.UncaughtExceptionHandler handler = Thread.getDefaultUncaughtExceptionHandler();
+    return handler == null ? "null" : handler.getClass().getName();
+  }
+
 }

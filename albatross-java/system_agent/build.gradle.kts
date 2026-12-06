@@ -29,6 +29,10 @@ android {
         sourceCompatibility = JavaVersion.valueOf(libs.versions.javaVersion.get())
         targetCompatibility = JavaVersion.valueOf(libs.versions.javaVersion.get())
     }
+    testOptions {
+        // host 单测不加载真实 Android 实现：android.jar 里的方法返回默认值
+        unitTests.isReturnDefaultValues = true
+    }
 //    kotlinOptions {
 //        jvmTarget = "1.8"
 //    }
@@ -57,4 +61,5 @@ dependencies {
         logger.lifecycle("[$name] Using Albatross libraries as AAR files.")
     }
     implementation(project(":agent_lib_common"))
+    testImplementation(libs.junit)
 }

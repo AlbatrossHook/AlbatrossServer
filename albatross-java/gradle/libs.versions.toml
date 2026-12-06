@@ -1,14 +1,16 @@
 [versions]
 compileSdk = "34"
-minSdk = "24"
+minSdk = "26"
 targetSdk = "34"
 versionCode ="101"
 versionName = "1.1"
 javaVersion = "VERSION_17"
 agp = "8.12.3"
 kotlin = "2.2.20"
+junit = "4.13.2"
 
 [libraries]
+junit = { module = "junit:junit", version.ref = "junit" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

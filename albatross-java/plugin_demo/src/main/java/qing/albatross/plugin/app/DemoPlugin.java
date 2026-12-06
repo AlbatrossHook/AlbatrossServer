@@ -8,7 +8,7 @@ import qing.albatross.core.Albatross;
 import qing.albatross.exception.AlbatrossErr;
 import qing.albatross.server.UnixRpcInstance;
 
-public class DemoPlugin extends AlbatrossPlugin implements DemoApi{
+public class DemoPlugin extends AlbatrossPlugin implements DemoApi {
 
   public static String prefix = "activity";
 
@@ -51,14 +51,17 @@ public class DemoPlugin extends AlbatrossPlugin implements DemoApi{
   @Override
   public void afterApplicationCreate(Application application) {
     Albatross.log("DemoPlugin afterApplicationCreate");
-    Albatross.getMainHandler().postDelayed(() -> {
-      Toast.makeText(application, "test app:" + application.getPackageManager(), Toast.LENGTH_LONG).show();
-    }, 4000);
   }
+
   @Override
   public void toastMsg(String msg) {
     Albatross.getMainHandler().post(() -> {
       Toast.makeText(Albatross.currentApplication(), msg, Toast.LENGTH_SHORT).show();
     });
+  }
+
+  @Override
+  public String frameworkPrefix() {
+    return Albatross.frameworkPrefix();
   }
 }

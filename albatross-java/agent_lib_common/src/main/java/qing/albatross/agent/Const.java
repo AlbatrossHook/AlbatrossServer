@@ -29,5 +29,8 @@ public class Const {
   public static final int DEX_PROCESS_SLEEPING = 10;
   public static final int DEX_LOAD_SUCCESS = 20;
   public static final int DEX_ALREADY_LOAD = 21;
+  /* 零 ClassLoader 装载的固有边界：同路径 dex 内容变了，但类名已经钉在旧 Class
+   * 对象上（同一 loader 内不可能重定义）⇒ 必须重启目标进程再注入。 */
+  public static final int DEX_NEED_RESTART = 22;
 
 }

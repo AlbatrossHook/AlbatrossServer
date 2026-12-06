@@ -21,6 +21,7 @@ import static qing.albatross.agent.InjectAgentBase.HOOK_FAIL;
 import static qing.albatross.agent.InjectAgentBase.HOOK_SUCCESS;
 import static qing.albatross.agent.InjectAgentBase.METHOD_NOT_FIND;
 
+import android.os.Handler;
 import android.os.Looper;
 
 import java.lang.reflect.Member;
@@ -68,7 +69,7 @@ import qing.albatross.tracker.OceanTracker;
  * 只作单次调用的兜底上限。追踪窗口本身仍是进程级共享的(OceanTracker 既有设计):
  * 并发调用/嵌套会共享事件计数与超时。
  *
- * <p>坑见 doc/pitfalls/pitfall-java-method-trace-per-invocation-20261006.md
+ *
  */
 public final class JavaMethodTrace {
 
@@ -76,8 +77,7 @@ public final class JavaMethodTrace {
    * 允许的事件位: 显式屏蔽 EXEC(1, →kDexPcMoved) 与 DUMP(0x80)。
    * 带 kDexPcMoved 的 AddListener/RemoveListener 在 ART 34+ 会遍历所有线程栈
    * (UpdateNeedsDexPcEventsOnStack), 只能在"其它线程静止"的上下文里执行 —— 本特征的
-   * arm/disarm 就跑在被 hook 方法的调用路径上, 绝不能带上该事件位。见
-   * src/android/instrumentation.cpp 头部注释与 doc/pitfalls/README.md 的 INS 栈遍历条目。
+   * arm/disarm 就跑在被 hook 方法的调用路径上, 绝不能带上该事件位。见实现注释。
    */
   public static final int ALLOWED_EVENTS = EventType.CALL | EventType.RETURN | EventType.BLOCK
       | EventType.FILE_READ | EventType.FIELD_WRITE;
@@ -234,7 +234,7 @@ public final class JavaMethodTrace {
     } else {
       /* 有在途调用: 正常由最后一次 afterCall 投递摘除; 这里加延时兜底,
          防 live 计数被异常路径(别的回调层抛异常打断 dispatchAfter)卡住。 */
-      Albatross.getMainHandler().postDelayed(() -> removeLayer(target), UNHOOK_FALLBACK_MS);
+      postRemoveLayer(target, UNHOOK_FALLBACK_MS);
     }
     return true;
   }
@@ -317,7 +317,7 @@ public final class JavaMethodTrace {
   /** dyn hook 分发与反射备份调用路径上的框架自身调用(见 LogSinker 注释) */
   private static boolean isInvocationPath(Member member) {
     String cls = member.getDeclaringClass().getName();
-    return cls.startsWith("qing.albatross.core.") || cls.startsWith("java.lang.reflect.");
+    return cls.startsWith(Albatross.corePrefix()) || cls.startsWith("java.lang.reflect.");
   }
 
   /**
@@ -357,20 +357,57 @@ public final class JavaMethodTrace {
   /**
    * 投递摘除: native 卸载会等在途调用 drain(dyn_quiesce), 直接在 trampoline 路径里调用
    * 会自我等待, 所以一律挪到执行路径之外(与 stop 走主线程投递同一个理由)。
+   *
+   * <p>没有 ActivityThread 的宿主(原生进程/无 Activity 环境)里没有可投递的
+   * main handler —— 这里退化成后台线程执行(同样不在执行路径上); 仍按 delayMs
+   * 延后, 语义与 postDelayed 一致。
    */
+  private static void postRemoveLayer(Target target, long delayMs) {
+    Handler handler = Albatross.mainHandlerOrNull();
+    if (handler != null) {
+      if (delayMs > 0)
+        handler.postDelayed(() -> removeLayer(target), delayMs);
+      else
+        handler.post(() -> removeLayer(target));
+      return;
+    }
+    Thread thread = new Thread(() -> {
+      if (delayMs > 0) {
+        try {
+          Thread.sleep(delayMs);
+        } catch (InterruptedException ignore) {
+        }
+      }
+      removeLayer(target);
+    }, "JavaMethodTrace-untrace");
+    thread.setDaemon(true);
+    thread.start();
+  }
+
   private static void scheduleRemove(Target target) {
-    Albatross.getMainHandler().post(() -> removeLayer(target));
+    postRemoveLayer(target, 0);
   }
 
   /**
    * 退出 disarm: 与 {@link OceanTracker#requestStop} 同策略 —— 主线程上拆 tracer
    * 不安全(栈上还有插桩帧), 投递到主线程稍后执行; 其它线程没有可投递的 Looper,
    * 直接停当前线程(既有的超时停止路径同样这么做)。
+   *
+   * <p>宿主链路(无 ActivityThread)没有 main handler: 主线程判定必须要求
+   * main Looper 非空, 否则"myLooper() == getMainLooper()"会在两者都为 null 时
+   * 误判为主线程; 判定为主线程但拿不到 handler 时就地停(停止本身只 disarm +
+   * 延迟拆除, 可从被追踪线程调用, 同 OceanTracker.requestStop 的降级)。
    */
   private static void stopCurrentThread(Armed armed) {
-    if (Looper.myLooper() == Looper.getMainLooper()) {
+    Looper mainLooper = Looper.getMainLooper();
+    if (mainLooper != null && Looper.myLooper() == mainLooper) {
+      Handler handler = Albatross.mainHandlerOrNull();
+      if (handler == null) {
+        OceanTracker.stopTraceMe();
+        return;
+      }
       armed.stopPending = true;
-      Albatross.getMainHandler().post(() -> {
+      handler.post(() -> {
         /* 投递期间可能又进入了目标方法: 让新的一轮在它自己的退出点再投递 */
         if (armed.stopPending && armed.depth == 0) {
           armed.stopPending = false;

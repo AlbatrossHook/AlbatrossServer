@@ -141,6 +141,27 @@ public class PluginMessage {
     }
   }
 
+  /**
+   * OceanTracker 事件行专用输出通道：走无损队列（队列满时阻塞生产者，不丢行）。
+   * <p>
+   * 与 {@link #log(String)} 分开是为了把行为限定在"追踪窗口"：普通业务/插件日志
+   * 仍是 best-effort，不会因为日志风暴被阻塞；追踪本身是调试态，事件行完整性
+   * 优先于被追踪线程的时序（丢一行就可能让调用/返回配对断开）。
+   */
+  public static void traceLog(String msg) {
+    BufferedDailyRollingLogger rolling = rollingLogger;
+    if (rolling != null) {
+      rolling.logLossless(msg);
+      return;
+    }
+    BufferedDailyRollingLogger app = appLogger;
+    if (app != null) {
+      app.logLossless(msg);
+    } else {
+      Log.i(TAG, msg);
+    }
+  }
+
   public static void appLog(String msg) {
     BufferedDailyRollingLogger app = appLogger;
     if (app != null) {
@@ -194,7 +215,10 @@ public class PluginMessage {
 
   public static void setLogger(String logDir, String baseName, boolean clean) {
     synchronized (LOGGER_CONFIG_LOCK) {
-      if (instance == null) {
+      /* 没有消息发送端（host-mode、无 RPC server 的纯 App 进程）时，显式目录的本地
+       * 文件日志仍然可用；只有"靠 AppMetaInfo/currentApplication 推目录"的调用才必须
+       * 有 instance（那条路径下面本来也会自己判断目录）。 */
+      if (instance == null && (logDir == null || logDir.length() < 2)) {
         return;
       }
       BufferedDailyRollingLogger oldLogger = rollingLogger;
@@ -251,13 +275,31 @@ public class PluginMessage {
     }
   }
 
+  /** flush_log 的等待上限：排空队列/写线程手上的一批，让随后 pull 能拿到完整尾巴 */
+  private static final long FLUSH_WAIT_MS = 3_000L;
+
   public static void flushLog() {
+    /* 原实现只 notify 不等待，RPC 的 flush_log 返回时队列可能还没落盘；宿主随后
+     * pull 就会少尾巴。这里改成有界等待（队列排空即返回），超时只告警。 */
     BufferedDailyRollingLogger rolling = rollingLogger;
-    if (rolling != null)
-      rolling.flush();
+    if (rolling != null && !rolling.flushAndWait(FLUSH_WAIT_MS)) {
+      if (!rolling.isClosed()) {
+        Albatross.log("flushLog timeout: pending=" + rolling.getPendingEntryCount());
+      }
+    }
     BufferedDailyRollingLogger app = appLogger;
-    if (app != null)
-      app.flush();
+    if (app != null) {
+      app.flushAndWait(FLUSH_WAIT_MS);
+    }
+  }
+
+  /**
+   * 滚动日志队列统计快照：{blockedCount, blockedWaitMillis, droppedCount, pendingEntries}；
+   * 没有文件日志时返回 null。trace_status 用它暴露"追踪输出是否被背压/退化丢弃"。
+   */
+  public static long[] logQueueStats() {
+    BufferedDailyRollingLogger rolling = rollingLogger;
+    return rolling == null ? null : rolling.getQueueStats();
   }
 
   static class MessageSender extends Thread {

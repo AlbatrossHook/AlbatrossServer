@@ -24,10 +24,14 @@ public class Const {
   public static final byte DATA_ERR = 4;
   public static final byte PKG_NOT_INSTALL = 5;
   public static final byte MISS_INFO = 6;
+  /* launch 过滤规格没下到 system_server（旧 agent 没有 set_intercept_filter / 根服务没有
+   * add_plugin_rule_ex，或 agent 拒绝了规格）：明确失败，不静默按 uid 全量注入。 */
+  public static final byte SET_FILTER_ERR = 7;
 
   public static final String PKG_SYSTEM_SERVER = "system_server";
   public static final int SYSTEM_UID = 1000;
 
+  //注入flag，与 src/server/pipe.h 的 InjectFlag 保持一致
   public static final int INJECT_KEEP = 0x10;
   public static final int INJECT_UNIX = 0x20;
   public static final int INJECT_MEMFD = 0x80;

@@ -541,6 +541,30 @@ public abstract class InjectAgentBase extends UnixRpcInstance implements InjectA
   }
 
   @Override
+  public String getDexLocations() {
+    try {
+      // 插件可能是 native add_plugin 路径装的（那时 Class::Init 已跑过，但仍走
+      // 补写路径）：查询前同步一次，结果总是最新。
+      Albatross.syncDexCacheLocations();
+      String[] lines = Albatross.getDefinedDexLocations();
+      if (lines == null || lines.length == 0)
+        return "";
+      StringBuilder sb = new StringBuilder();
+      for (String line : lines) {
+        if (line == null)
+          continue;
+        if (sb.length() > 0)
+          sb.append('\n');
+        sb.append(line);
+      }
+      return sb.toString();
+    } catch (Throwable e) {
+      // 老 native 库没有这个方法（UnsatisfiedLinkError）：按"查不到"降级，不抛给 RPC。
+      return "";
+    }
+  }
+
+  @Override
   public String printAllClassLoader() {
     return Albatross.getClassLoaderList().toString();
   }

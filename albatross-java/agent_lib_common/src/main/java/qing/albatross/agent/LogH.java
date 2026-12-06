@@ -57,7 +57,7 @@ public final class LogH {
   }
 
   private static String getPriorityString(int priority) {
-    switch (priority) {
+     switch (priority) {
       case VERBOSE :return "V";
       case DEBUG :return  "D";
       case INFO : return "I";

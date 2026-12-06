@@ -22,6 +22,11 @@ android {
             )
         }
     }
+    testOptions {
+        // host JVM 单测只覆盖纯逻辑（UncaughtHandlerCapture）：不碰 android.* 桩，
+        // 但同一个源集里若有引用 Build/Log 的用例，按默认值返回而不是抛 Stub!。
+        unitTests.isReturnDefaultValues = true
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.valueOf(libs.versions.javaVersion.get())
         targetCompatibility = JavaVersion.valueOf(libs.versions.javaVersion.get())
@@ -48,4 +53,5 @@ dependencies {
         logger.lifecycle("[$name] Using Albatross libraries as AAR files.")
     }
     compileOnly(project(":agent_lib_common"))
+    testImplementation(libs.junit)
 }

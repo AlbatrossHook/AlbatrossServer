@@ -44,4 +44,7 @@ dependencies {
         implementation("qing.albatross:server-release:1.0@aar")
         logger.lifecycle("[$name] Using Albatross libraries as AAR files.")
     }
+    testImplementation(libs.junit)
+    // JVM 单测里 android.jar 的 org.json 是 throw-stub，换真实现解析断言
+    testImplementation("org.json:json:20231013")
 }

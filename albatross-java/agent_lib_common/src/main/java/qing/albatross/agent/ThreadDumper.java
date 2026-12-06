@@ -24,8 +24,8 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.Map;
 
-import qing.albatross.common.ThreadConfig;
 import qing.albatross.core.Albatross;
+import qing.albatross.common.ThreadConfig;
 
 public class ThreadDumper {
 

@@ -15,15 +15,17 @@
  */
 package qing.albatross.android.system_server;
 
+import qing.albatross.annotation.CallWay;
+import qing.albatross.annotation.ExecutionOption;
 import qing.albatross.annotation.MethodBackup;
 import qing.albatross.annotation.TargetClass;
 
 @TargetClass(className = "com.android.server.am.HostingRecord", required = false)
 public class HostingRecordH {
 
-  @MethodBackup
+  @MethodBackup(callWay = CallWay.MIRROR, targetExec = ExecutionOption.DISABLE_JIT | ExecutionOption.AOT)
   public static native String getType(Object record);
 
-  @MethodBackup
+  @MethodBackup(callWay = CallWay.MIRROR, targetExec = ExecutionOption.DISABLE_JIT | ExecutionOption.AOT)
   public static native String getName(Object record);
 }

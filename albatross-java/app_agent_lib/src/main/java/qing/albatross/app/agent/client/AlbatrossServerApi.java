@@ -47,6 +47,16 @@ public interface AlbatrossServerApi {
 
   byte addPluginRule(int pluginId, int appId, String process);
 
+  /**
+   * 添加插件规则并附带 launch 二级过滤（进程名/组件类型）。
+   *
+   * <p>process 语义同 {@link #addPluginRule}（uid 1000 时是包名 token）；filterPkg 是过滤项
+   * 挂靠的包名（null = 对该 uid 的所有包生效）；processes/types 是逗号分隔的规格。
+   * 旧根服务没有这个 RPC 时客户端会拿到 {@code SET_FILTER_ERR}，不会静默降级。
+   */
+  byte addPluginRuleEx(int pluginId, int appId, String process, String filterPkg,
+      String processes, String types);
+
   void setAppInfo(int uid, String info);
 
   byte disablePlugin(int pid, int pluginId);
@@ -56,9 +66,11 @@ public interface AlbatrossServerApi {
   byte setSystemServerAgent(String agentDex, String agentClass, String serverName, int albatrossInitFlags, String serverAddress, int initFlags);
 
 
-  boolean removePlugin(int uid, String pluginDex);
-
   boolean patchSelinux();
+
+  /* 动态追加 SELinux allow 规则（allow <source> <target>:<klass> { <perms> }）。
+   * 返回成功 ensure 的权限条数（含原本已存在的），负值为服务端错误码。 */
+  int addSelinuxRule(String source, String target, String klass, String perms);
 
   boolean supportExtendKpm();
 

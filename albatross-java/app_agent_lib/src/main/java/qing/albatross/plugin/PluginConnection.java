@@ -20,6 +20,7 @@ import static qing.albatross.app.agent.client.Const.MISS_INFO;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.os.Build;
 
 import qing.albatross.app.agent.client.AlbatrossClient;
 import qing.albatross.app.agent.client.Const;
@@ -31,6 +32,14 @@ import qing.albatross.core.Albatross;
 public class PluginConnection {
 
   public static final String SYSTEM_SERVER_ENTRY = "qing.albatross.android.system_server.SystemServerInjectAgent";
+
+  /* Android 17 (API 37) 起 ART 的 JIT 缓存 memfd 属于新 object class memfd_file，
+   * 且 system_server 看到的这份 memfd 标签是 system_server_startup（启动域创建），
+   * 只有启动域被放行 execute；稳态 system_server 域对 JIT 代码页做 mprotect(RWX)
+   * 会被 avc 拒（EACCES），拦截器随后直写只读页 → system_server SIGSEGV 重启。
+   * 基础 selinux_patch_policy 表里没有这条（类只在 A17+ 存在），必须连上服务后动态补。
+   */
+  private static final int ANDROID_17_SDK = 37;
 
 
   AlbatrossClient client;
@@ -79,6 +88,7 @@ public class PluginConnection {
         client1.set_2ndArchLib(secondLibrary);
       }
       client1.patchSelinux();
+      addAndroid17SelinuxRules(client1);
       try {
         //旧服务端可能没有该 handler，注册失败时该 native 方法不可调用，不能影响连接建立
         client1.setInjectFlags(injectFlags, null);
@@ -98,7 +108,28 @@ public class PluginConnection {
     return null;
   }
 
+  /**
+   * 补 Android 17 的 memfd_file execute 规则（背景见 {@link #ANDROID_17_SDK}）。
+   * 老服务端没有 add_selinux_rule handler 时该 native 方法不会被替换成 RPC stub，
+   * 调用会抛 UnsatisfiedLinkError；与 setInjectFlags 同口径：只记日志，不阻断连接。
+   */
+  private static void addAndroid17SelinuxRules(AlbatrossClient client) {
+    if (Build.VERSION.SDK_INT < ANDROID_17_SDK)
+      return;
+    try {
+      int res = client.addSelinuxRule("system_server", "system_server_startup", "memfd_file", "execute");
+      Albatross.log("add selinux rule system_server system_server_startup:memfd_file execute -> " + res);
+    } catch (Throwable e) {
+      Albatross.log("add selinux rule fail:" + e);
+    }
+  }
+
   public int doInject(String pkg, String pluginDex, String pluginClass, String param1, int param2) {
+    return doInject(pkg, pluginDex, null, pluginClass, param1, param2);
+  }
+
+  public int doInject(String pkg, String pluginDex, String pluginLib, String pluginClass,
+                      String param1, int param2) {
     int pid = client.getProcessPid(pkg);
     if (pid > 0) {
       String tempDir = null;
@@ -111,7 +142,7 @@ public class PluginConnection {
         return -1;
       return client.loadPlugin(pid, appApgAgentDex, null, Albatross.class.getName(),
           AppInjectAgent.class.getName(), "albatross_load_init", albatrossInitFlags,
-          null, pluginDex, null, pluginClass, param1, param2);
+          null, pluginDex, pluginLib, pluginClass, param1, param2);
     }
     return -2;
   }
@@ -155,7 +186,12 @@ public class PluginConnection {
 
 
   public byte registerPlugin(int pluginId, String pluginDex, String pluginClass, String param1, int param2) {
-    return client.registerPlugin(pluginId, pluginDex, null, pluginClass, param1, param2);
+    return registerPlugin(pluginId, pluginDex, null, pluginClass, param1, param2);
+  }
+
+  public byte registerPlugin(int pluginId, String pluginDex, String pluginLib, String pluginClass,
+                             String param1, int param2) {
+    return client.registerPlugin(pluginId, pluginDex, pluginLib, pluginClass, param1, param2);
   }
 
   public byte modifyPlugin(int pluginId, String pluginClass, String param1, int param2) {
@@ -175,17 +211,42 @@ public class PluginConnection {
   }
 
   public byte addPluginRule(int pluginId, String pkg) {
+    return addPluginRule(pluginId, pkg, null, null);
+  }
+
+  /**
+   * 添加 launch 规则；processes/types 非空时携带进程名/组件类型过滤。
+   *
+   * <p>过滤规格由 target 包统一挂靠（共享 uid 下按包区分）。旧根服务没有
+   * {@code add_plugin_rule_ex} 时返回 {@link Const#SET_FILTER_ERR}，绝不静默按 uid 全量注入。
+   */
+  public byte addPluginRule(int pluginId, String pkg, String processes, String types) {
     try {
+      boolean filtered = !isEmpty(processes) || !isEmpty(types);
       if (Const.PKG_SYSTEM_SERVER.equals(pkg)) {
+        /* system_server 伪目标是「立即加载进 system_server」，不走 launch 拦截，过滤无意义 */
+        if (filtered)
+          return Const.SET_FILTER_ERR;
         return client.addPluginRule(pluginId, Const.SYSTEM_UID, null);
       } else {
         ApplicationInfo applicationInfo = Albatross.currentApplication().getPackageManager().getApplicationInfo(pkg, 0);
         int uid = applicationInfo.uid;
+        String processArg = Const.SYSTEM_UID == uid ? pkg : null;
         byte res;
-        if (Const.SYSTEM_UID == uid) {
-          res = client.addPluginRule(pluginId, uid, pkg);
-        } else {
-          res = client.addPluginRule(pluginId, uid, null);
+        try {
+          /* 总是走扩展入口：空规格表示「该 (uid,pkg) 无过滤」，会显式清掉 agent 上的旧过滤
+           * （否则「先配了过滤、后又取消」会留下一条永远生效的旧规则）。
+           * 旧根服务没有这个 RPC 时它不会被替换成 RPC stub，调用直接抛 UnsatisfiedLinkError
+           * （getApiSignature 对根服务自身的 CMD_AUTO 方法返回 null，不能用来判存在）。
+           * 只接这个错误：其它异常（连接断开等）照常抛给调用方，别吞掉真实故障。 */
+          res = client.addPluginRuleEx(pluginId, uid, processArg, pkg, processes, types);
+        } catch (UnsatisfiedLinkError e) {
+          if (filtered) {
+            /* 根服务太旧：没有带过滤的 RPC，明确失败（调用方提示更新核心包） */
+            Albatross.log("add_plugin_rule_ex missing on server: " + e);
+            return Const.SET_FILTER_ERR;
+          }
+          res = client.addPluginRule(pluginId, uid, processArg);
         }
         if (res == MISS_INFO) {
           PackageInfo packageInfo = Albatross.currentApplication().getPackageManager().getPackageInfo(pkg, 0);
@@ -199,6 +260,10 @@ public class PluginConnection {
     } catch (PackageManager.NameNotFoundException e) {
       return 0;
     }
+  }
+
+  private static boolean isEmpty(String value) {
+    return value == null || value.isEmpty();
   }
 
 
