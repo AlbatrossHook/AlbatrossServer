@@ -1,5 +1,12 @@
 https://github.com/AlbatrossHook/AlbatrossServer/releases
+（release 里的 app_agent.dex / system_server.dex 就是裸 dex，可以直接用）
 
-自己编译albatross_config_local.toml需要配置以下变量
+自己编译：gradle 构建 agent 后跑
+  python3 script/build_agent_dex.py
+它用 SDK 的 d8 把 APK 里的 classes*.dex 合并成单个裸 dex 写进本目录；--check 只校验不生成。
+不要把 APK 原样拷成 .dex：虽然也能加载，但 ART 会把 deflate 的 classes*.dex 解进匿名内存，
+注入进程里就没有该 dex 的文件映射，按 maps/sha256 校验"加载了哪个 agent"的工具会误判。
+
+albatross_config_local.toml 需要配置以下变量
 system_server_agent_file
 app_agent_file
